@@ -1,0 +1,422 @@
+//! Extraction preflight for names that collide on the destination (issue 5103).
+//!
+//! A ZIP or RAR made on Linux or macOS can hold two files whose names differ only by case
+//! (`icons/appimage.ico` and `icons/Appimage.ico`). Windows compares those names without case, so
+//! extracting both into one folder gives the second entry a numbered name unless the user chose a
+//! policy. Nothing here touches the disk: `plan` groups the listed members and `CollisionFilter`
+//! leaves out the entries a chosen policy does not extract.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::{ArchiveEntry, sanitize};
+
+/// One member taking part in a name collision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictEntry {
+    /// The member name as the archive stores it.
+    pub path: String,
+    /// The relative path it would be written under, `/`-separated.
+    pub dest: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub modified_ms: i64,
+    /// Exact relative path for the filter (separators of the current platform).
+    rel: PathBuf,
+    /// Position in the archive's listing; the first or last entry of a collision is chosen by it.
+    order: usize,
+}
+
+impl ConflictEntry {
+    fn key(&self) -> MemberKey {
+        (self.dest.clone(), self.is_dir)
+    }
+}
+
+/// The members that share one folded name, in archive order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseConflict {
+    /// The folded, `/`-separated name the destination compares by.
+    pub name: String,
+    pub entries: Vec<ConflictEntry>,
+}
+
+/// What the user chose for every collision in the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollisionChoice {
+    /// Extract all of them; the later entry is renamed with a number, as extraction did before.
+    #[default]
+    KeepBoth,
+    /// Extract only the first entry of each collision.
+    KeepFirst,
+    /// Extract only the last entry of each collision.
+    KeepLast,
+}
+
+type MemberKey = (String, bool);
+
+/// Groups `entries` whose destination paths collide.
+///
+/// `case_insensitive` is the target file system's rule (Windows here). Even on a case-sensitive
+/// file system exact duplicate member names collide; differing case alone does not. Symbolic links
+/// are left out: extraction skips them and reports them separately. Directories that only differ
+/// by case merge and are not reported; a file against a directory (explicit or needed by a child
+/// entry) is a collision.
+pub fn plan(entries: &[ArchiveEntry], case_insensitive: bool) -> Vec<CaseConflict> {
+    // key -> (entries at that exact destination, earliest child that needs it as a directory)
+    let mut buckets: HashMap<String, Vec<ConflictEntry>> = HashMap::new();
+    let mut order_of_key: Vec<String> = Vec::new();
+    let mut implicit_dir: HashMap<String, (usize, String, PathBuf)> = HashMap::new();
+
+    for (ix, e) in entries.iter().enumerate() {
+        if e.is_link {
+            continue;
+        }
+        let Ok(Some(rel)) = sanitize(&e.path) else { continue };
+        let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        // every strict ancestor of a member is a directory the extraction needs
+        let mut anc = String::new();
+        let mut anc_path = PathBuf::new();
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                anc.push('/');
+            }
+            anc.push_str(part);
+            anc_path.push(part);
+            if i + 1 < parts.len() {
+                let folded = if case_insensitive { anc.to_lowercase() } else { anc.clone() };
+                implicit_dir.entry(folded).or_insert_with(|| (ix, anc.clone(), anc_path.clone()));
+            }
+        }
+        let dest = parts.join("/");
+        let key = if case_insensitive { dest.to_lowercase() } else { dest.clone() };
+        if !buckets.contains_key(&key) {
+            order_of_key.push(key.clone());
+        }
+        buckets.entry(key).or_default().push(ConflictEntry {
+            path: e.path.clone(),
+            dest,
+            size: e.size,
+            is_dir: e.is_dir,
+            modified_ms: e.modified_ms,
+            rel,
+            order: ix,
+        });
+    }
+
+    let mut out = Vec::new();
+    for key in order_of_key {
+        let mut members = buckets.remove(&key).unwrap_or_default();
+        if members.is_empty() {
+            continue;
+        }
+        if !members.iter().any(|m| m.is_dir)
+            && let Some((order, dest, rel)) = implicit_dir.get(&key)
+        {
+            members.push(ConflictEntry {
+                path: format!("{dest}/"),
+                dest: dest.clone(),
+                size: 0,
+                is_dir: true,
+                modified_ms: 0,
+                rel: rel.clone(),
+                order: *order,
+            });
+        }
+        // no collision: one entry (also an implicit directory alone is no member), or only folders
+        if members.len() < 2 || members.iter().all(|m| m.is_dir) {
+            continue;
+        }
+        members.sort_by_key(|m| m.order);
+        out.push(CaseConflict { name: key, entries: members });
+    }
+    // archive-like order: the first member listed decides where a group appears
+    out.sort_by_key(|c| c.entries.iter().map(|e| e.order).min().unwrap_or(usize::MAX));
+    out
+}
+
+/// The entries extraction leaves out for `choice`.
+///
+/// Kept apart from the public options so existing callers (including the macOS crate) keep the
+/// same `Options` shape and behavior. Cheap to clone; the "keep one of identical names" counter is
+/// shared by all clone workers of one extraction.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CollisionFilter {
+    /// Exact `(relative path, is directory)` entries to leave out entirely.
+    skip: Arc<HashSet<MemberKey>>,
+    /// Folded directory paths that lost to a file: every child below them is left out too.
+    skip_dirs: Arc<HashSet<String>>,
+    /// Exact keys of which only the first occurrence is written (identical duplicate names).
+    first_once: Arc<HashSet<MemberKey>>,
+    /// The first occurrences already written for `first_once`.
+    first_claimed: Arc<Mutex<HashSet<MemberKey>>>,
+    /// Exact keys of which only the last occurrence is written; the count is decremented as
+    /// members arrive.
+    last: Arc<Mutex<HashMap<MemberKey, u32>>>,
+}
+
+impl CollisionFilter {
+    pub(crate) fn for_choice(conflicts: &[CaseConflict], choice: CollisionChoice) -> Self {
+        let this = Self::default();
+        if choice == CollisionChoice::KeepBoth {
+            return this;
+        }
+        let mut skip = HashSet::new();
+        let mut skip_dirs = HashSet::new();
+        let mut first_once = HashSet::new();
+        let mut last: HashMap<MemberKey, u32> = HashMap::new();
+        for c in conflicts {
+            let entries = &c.entries;
+            let Some(winner) = (match choice {
+                CollisionChoice::KeepFirst => entries.first(),
+                CollisionChoice::KeepLast => entries.last(),
+                CollisionChoice::KeepBoth => None,
+            }) else {
+                continue;
+            };
+            if winner.is_dir {
+                // Folders merge. A file that has the folder's name leaves; the folders stay.
+                for e in entries.iter().filter(|e| !e.is_dir) {
+                    skip.insert(e.key());
+                }
+                continue;
+            }
+            let winner_key = winner.key();
+            let same = entries.iter().filter(|e| !e.is_dir && e.key() == winner_key).count();
+            if same > 1 {
+                match choice {
+                    CollisionChoice::KeepFirst => {
+                        first_once.insert(winner_key.clone());
+                    }
+                    CollisionChoice::KeepLast => {
+                        last.insert(winner_key.clone(), same as u32);
+                    }
+                    CollisionChoice::KeepBoth => {}
+                }
+            }
+            for e in entries {
+                if e.is_dir {
+                    skip.insert(e.key());
+                    // Folded: a child may spell the folder with another case.
+                    skip_dirs.insert(c.name.clone());
+                } else if e.key() != winner_key {
+                    skip.insert(e.key());
+                }
+            }
+        }
+        Self {
+            skip: Arc::new(skip),
+            skip_dirs: Arc::new(skip_dirs),
+            first_once: Arc::new(first_once),
+            first_claimed: Arc::new(Mutex::new(HashSet::new())),
+            last: Arc::new(Mutex::new(last)),
+        }
+    }
+
+    /// Whether extraction writes the member at `rel` (`is_dir` for a directory entry).
+    pub(crate) fn admits(&self, rel: &Path, is_dir: bool) -> bool {
+        if !self.skip_dirs.is_empty() {
+            // strict ancestors only; the entry's own key is checked below
+            let parts: Vec<_> = rel.components().collect();
+            let mut anc = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                if i + 1 == parts.len() {
+                    break;
+                }
+                if i > 0 {
+                    anc.push('/');
+                }
+                anc.push_str(&part.as_os_str().to_string_lossy());
+                if self.skip_dirs.contains(&anc.to_lowercase()) {
+                    return false;
+                }
+            }
+        }
+        let key = (
+            rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+            is_dir,
+        );
+        if self.skip.contains(&key) {
+            return false;
+        }
+        if self.first_once.contains(&key) {
+            return self.first_claimed.lock().unwrap_or_else(|p| p.into_inner()).insert(key);
+        }
+        {
+            let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(left) = last.get_mut(&key) {
+                if *left > 1 {
+                    *left -= 1;
+                    return false;
+                }
+                if *left == 1 {
+                    *left = 0;
+                    return true;
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ent(path: &str, is_dir: bool) -> ArchiveEntry {
+        ArchiveEntry { path: path.into(), size: if is_dir { 0 } else { 4 }, packed: 0, is_dir, modified_ms: 0, encrypted: false, is_link: false }
+    }
+
+    fn paths(c: &CaseConflict) -> Vec<&str> {
+        c.entries.iter().map(|e| e.path.as_str()).collect()
+    }
+
+    fn admits(f: &CollisionFilter, p: &str, dir: bool) -> bool {
+        f.admits(Path::new(p), dir)
+    }
+
+    #[test]
+    fn case_only_files_collide_and_each_choice_leaves_the_chosen_one() {
+        let entries = [ent("icons/appimage.ico", false), ent("icons/Appimage.ico", false)];
+        let plan = plan(&entries, true);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(paths(&plan[0]), ["icons/appimage.ico", "icons/Appimage.ico"]);
+        assert_eq!(plan[0].name, "icons/appimage.ico");
+
+        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth);
+        assert!(admits(&both, "icons/appimage.ico", false) && admits(&both, "icons/Appimage.ico", false));
+
+        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
+        assert!(admits(&first, "icons/appimage.ico", false));
+        assert!(!admits(&first, "icons/Appimage.ico", false));
+
+        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
+        assert!(!admits(&last, "icons/appimage.ico", false));
+        assert!(admits(&last, "icons/Appimage.ico", false));
+    }
+
+    #[test]
+    fn separators_trailing_characters_and_unicode_case_fold_like_extraction() {
+        let entries = [
+            ent(r"icons\appimage.ico", false),
+            ent("icons/Appimage.ico", false),
+            ent("rapor.", false),
+            ent("RAPOR_", false),
+            ent("Café/CAFÉ.TXT", false),
+            ent("café/café.txt", false),
+        ];
+        let plan = plan(&entries, true);
+        let names: Vec<Vec<&str>> = plan.iter().map(paths).collect();
+        assert!(names.contains(&vec![r"icons\appimage.ico", "icons/Appimage.ico"]), "{names:?}");
+        assert!(names.contains(&vec!["rapor.", "RAPOR_"]), "{names:?}");
+        assert!(names.contains(&vec!["Café/CAFÉ.TXT", "café/café.txt"]), "{names:?}");
+        assert_eq!(plan.len(), 3);
+    }
+
+    #[test]
+    fn a_file_against_a_folder_or_its_child_is_a_collision() {
+        let entries = [
+            ent("icons/Appimage.ico", false),
+            ent("icons/Appimage.ico/", true),
+            ent("icons/Appimage.ico/x.txt", false),
+        ];
+        let plan = plan(&entries, true);
+        let group = plan.iter().find(|c| c.name == "icons/appimage.ico").expect("file and folder collide");
+        assert_eq!(paths(group), ["icons/Appimage.ico", "icons/Appimage.ico/"]);
+
+        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
+        assert!(admits(&first, "icons/Appimage.ico", false));
+        assert!(!admits(&first, "icons/Appimage.ico", true));
+        assert!(!admits(&first, "icons/Appimage.ico/x.txt", false), "children cannot live under the kept file");
+
+        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
+        assert!(!admits(&last, "icons/Appimage.ico", false));
+        assert!(admits(&last, "icons/Appimage.ico", true));
+        assert!(admits(&last, "icons/Appimage.ico/x.txt", false));
+    }
+
+    #[test]
+    fn an_implicit_folder_from_a_child_collides_with_a_file_of_that_name() {
+        // ZIPs often omit folder entries: foo/bar.txt needs foo to be a folder
+        let entries = [ent("foo", false), ent("foo/bar.txt", false)];
+        let conflicts = plan(&entries, true);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(paths(&conflicts[0]), ["foo", "foo/"]);
+        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst);
+        assert!(admits(&first, "foo", false));
+        assert!(!admits(&first, "foo/bar.txt", false));
+        let last = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepLast);
+        assert!(!admits(&last, "foo", false));
+        assert!(admits(&last, "foo/bar.txt", false));
+        // differing case on the child still lies under the kept folder, or below the dropped one
+        let mixed = [ent("FOO", false), ent("foo/bar.txt", false)];
+        let mixed_plan = plan(&mixed, true);
+        let keep_file = CollisionFilter::for_choice(&mixed_plan, CollisionChoice::KeepFirst);
+        assert!(admits(&keep_file, "FOO", false));
+        assert!(!admits(&keep_file, "foo/bar.txt", false));
+        let keep_dir = CollisionFilter::for_choice(&mixed_plan, CollisionChoice::KeepLast);
+        assert!(!admits(&keep_dir, "FOO", false));
+        assert!(admits(&keep_dir, "foo/bar.txt", false));
+    }
+
+    #[test]
+    fn exact_duplicates_collide_and_one_copy_stays_when_one_is_chosen() {
+        let entries = [ent("same.txt", false), ent("same.txt", false), ent("a.txt", false)];
+        let plan = plan(&entries, true);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(paths(&plan[0]), ["same.txt", "same.txt"]);
+
+        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth);
+        assert!(admits(&both, "same.txt", false) && admits(&both, "same.txt", false));
+        assert!(admits(&both, "a.txt", false));
+
+        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
+        assert!(admits(&first, "same.txt", false));
+        assert!(!admits(&first, "same.txt", false));
+        assert!(admits(&first, "a.txt", false));
+
+        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
+        assert!(!admits(&last, "same.txt", false));
+        assert!(admits(&last, "same.txt", false));
+        assert!(!admits(&last, "same.txt", false), "only one remains");
+    }
+
+    #[test]
+    fn unique_names_and_plain_folders_keep_extracting_everything() {
+        let entries = [ent("icons/appimage.ico", false), ent("photos/", true), ent("Photos/", true), ent("photos/a.jpg", false), ent("Photos/b.jpg", false), ent("readme.txt", false)];
+        let plan = plan(&entries, true);
+        assert!(plan.is_empty(), "{plan:?}");
+        for choice in [CollisionChoice::KeepBoth, CollisionChoice::KeepFirst, CollisionChoice::KeepLast] {
+            let f = CollisionFilter::for_choice(&plan, choice);
+            for e in &entries {
+                assert!(admits(&f, &e.path, e.is_dir), "{choice:?} {}", e.path);
+            }
+        }
+    }
+
+    #[test]
+    fn a_case_sensitive_destination_keeps_case_only_names_but_not_exact_duplicates() {
+        let entries = [ent("icons/appimage.ico", false), ent("icons/Appimage.ico", false), ent("same.txt", false), ent("same.txt", false)];
+        let plan = plan(&entries, false);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].name, "same.txt");
+        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth);
+        for p in ["icons/appimage.ico", "icons/Appimage.ico", "same.txt"] {
+            assert!(admits(&both, p, false), "{p}");
+        }
+    }
+
+    #[test]
+    fn symlink_entries_are_not_part_of_name_collisions() {
+        let mut link = ent("icons/Appimage.ico", false);
+        link.is_link = true;
+        let entries = [ent("icons/appimage.ico", false), link];
+        let plan = plan(&entries, true);
+        assert!(plan.is_empty(), "{plan:?}");
+    }
+}

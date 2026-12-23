@@ -1061,7 +1061,7 @@ mod tests {
     #[test]
     fn archived_folder_size_counts_descendants_from_the_listing() {
         let item = |path: &str, size, is_dir| rf_archive::ArchiveEntry {
-            path: path.into(), size, is_dir, packed: 0, modified_ms: 0, encrypted: false,
+            path: path.into(), size, is_dir, packed: 0, modified_ms: 0, encrypted: false, is_link: false,
         };
         let entries = [
             item("album/photos/", 0, true),

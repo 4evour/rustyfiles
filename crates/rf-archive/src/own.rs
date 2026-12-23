@@ -90,6 +90,8 @@ struct Shared<'a> {
     /// Folders whose name a link held in `dest`, and the free name each is made under (see `crate::unlinked`); one lock for all the
     /// writers, so two of them never pick different names for one folder.
     relinked: Mutex<std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>>,
+    /// Members left out by the collision choice made before extraction (issue 5103).
+    collision: crate::collision::CollisionFilter,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -204,7 +206,12 @@ impl rarchive::Sink for DiskSink<'_> {
             return Ok(false);
         }
         if e.is_link {
-            self.sh.stats.lock().unwrap().skipped += 1;
+            let mut st = self.sh.stats.lock().unwrap();
+            st.skipped += 1;
+            st.links_skipped += 1;
+            return Ok(false);
+        }
+        if !self.sh.collision.admits(&rel, e.is_dir) {
             return Ok(false);
         }
         let at = {
@@ -360,6 +367,7 @@ pub(crate) fn extract(
     a: rarchive::Archive,
     dest: &Path,
     only: &crate::Only,
+    collision: &crate::collision::CollisionFilter,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -402,6 +410,7 @@ pub(crate) fn extract(
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
         relinked: Mutex::new(std::collections::HashMap::new()),
+        collision: collision.clone(),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
@@ -456,4 +465,3 @@ pub(crate) fn extract(
     report(progress, &sh);
     Ok(sh.stats.into_inner().unwrap())
 }
-
