@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::{ArchiveEntry, sanitize};
 
@@ -64,12 +64,20 @@ type MemberKey = (String, bool);
 /// by case merge and are not reported; a file against a directory (explicit or needed by a child
 /// entry) is a collision.
 pub fn plan(entries: &[ArchiveEntry], case_insensitive: bool) -> Vec<CaseConflict> {
+    let ordered: Vec<(usize, &ArchiveEntry)> = entries.iter().enumerate().collect();
+    plan_ordered(&ordered, case_insensitive)
+}
+
+/// [`plan`] with each member's position in the archive's full listing. Extraction passes the
+/// original index so `KeepFirst` / `KeepLast` can leave out identical-name duplicates by archive
+/// order, however parallel decoder workers schedule them.
+pub(crate) fn plan_ordered(entries: &[(usize, &ArchiveEntry)], case_insensitive: bool) -> Vec<CaseConflict> {
     // key -> (entries at that exact destination, earliest child that needs it as a directory)
     let mut buckets: HashMap<String, Vec<ConflictEntry>> = HashMap::new();
     let mut order_of_key: Vec<String> = Vec::new();
     let mut implicit_dir: HashMap<String, (usize, String, PathBuf)> = HashMap::new();
 
-    for (ix, e) in entries.iter().enumerate() {
+    for &(ix, e) in entries {
         if e.is_link {
             continue;
         }
@@ -142,21 +150,17 @@ pub fn plan(entries: &[ArchiveEntry], case_insensitive: bool) -> Vec<CaseConflic
 /// The entries extraction leaves out for `choice`.
 ///
 /// Kept apart from the public options so existing callers (including the macOS crate) keep the
-/// same `Options` shape and behavior. Cheap to clone; the "keep one of identical names" counter is
-/// shared by all clone workers of one extraction.
+/// same `Options` shape and behavior. Cheap to clone; the choice is fixed when the filter is
+/// built, so the extraction workers never race over which duplicate "arrived first".
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CollisionFilter {
     /// Exact `(relative path, is directory)` entries to leave out entirely.
     skip: Arc<HashSet<MemberKey>>,
     /// Folded directory paths that lost to a file: every child below them is left out too.
     skip_dirs: Arc<HashSet<String>>,
-    /// Exact keys of which only the first occurrence is written (identical duplicate names).
-    first_once: Arc<HashSet<MemberKey>>,
-    /// The first occurrences already written for `first_once`.
-    first_claimed: Arc<Mutex<HashSet<MemberKey>>>,
-    /// Exact keys of which only the last occurrence is written; the count is decremented as
-    /// members arrive.
-    last: Arc<Mutex<HashMap<MemberKey, u32>>>,
+    /// Archive positions left out among identical `(path, is directory)` duplicates; the kept
+    /// position is the first or last by archive order, never by worker arrival.
+    skip_orders: Arc<HashSet<usize>>,
 }
 
 impl CollisionFilter {
@@ -167,8 +171,7 @@ impl CollisionFilter {
         }
         let mut skip = HashSet::new();
         let mut skip_dirs = HashSet::new();
-        let mut first_once = HashSet::new();
-        let mut last: HashMap<MemberKey, u32> = HashMap::new();
+        let mut skip_orders = HashSet::new();
         for c in conflicts {
             let entries = &c.entries;
             let Some(winner) = (match choice {
@@ -186,24 +189,18 @@ impl CollisionFilter {
                 continue;
             }
             let winner_key = winner.key();
-            let same = entries.iter().filter(|e| !e.is_dir && e.key() == winner_key).count();
-            if same > 1 {
-                match choice {
-                    CollisionChoice::KeepFirst => {
-                        first_once.insert(winner_key.clone());
-                    }
-                    CollisionChoice::KeepLast => {
-                        last.insert(winner_key.clone(), same as u32);
-                    }
-                    CollisionChoice::KeepBoth => {}
-                }
-            }
             for e in entries {
                 if e.is_dir {
                     skip.insert(e.key());
                     // Folded: a child may spell the folder with another case.
                     skip_dirs.insert(c.name.clone());
-                } else if e.key() != winner_key {
+                } else if e.key() == winner_key {
+                    // Identical names: keep exactly the chosen archive position. Different
+                    // spellings are handled by `skip` above and need no arrival state.
+                    if e.order != winner.order {
+                        skip_orders.insert(e.order);
+                    }
+                } else {
                     skip.insert(e.key());
                 }
             }
@@ -211,14 +208,14 @@ impl CollisionFilter {
         Self {
             skip: Arc::new(skip),
             skip_dirs: Arc::new(skip_dirs),
-            first_once: Arc::new(first_once),
-            first_claimed: Arc::new(Mutex::new(HashSet::new())),
-            last: Arc::new(Mutex::new(last)),
+            skip_orders: Arc::new(skip_orders),
         }
     }
 
     /// Whether extraction writes the member at `rel` (`is_dir` for a directory entry).
-    pub(crate) fn admits(&self, rel: &Path, is_dir: bool) -> bool {
+    /// `order` is its position in the archive listing (needed for identical-name duplicates);
+    /// formats that are not preflighted pass `None` and only use the name-based sets.
+    pub(crate) fn admits(&self, rel: &Path, is_dir: bool, order: Option<usize>) -> bool {
         if !self.skip_dirs.is_empty() {
             // strict ancestors only; the entry's own key is checked below
             let parts: Vec<_> = rel.components().collect();
@@ -243,22 +240,8 @@ impl CollisionFilter {
         if self.skip.contains(&key) {
             return false;
         }
-        if self.first_once.contains(&key) {
-            return self.first_claimed.lock().unwrap_or_else(|p| p.into_inner()).insert(key);
-        }
-        {
-            let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(left) = last.get_mut(&key) {
-                if *left > 1 {
-                    *left -= 1;
-                    return false;
-                }
-                if *left == 1 {
-                    *left = 0;
-                    return true;
-                }
-                return false;
-            }
+        if order.is_some_and(|o| self.skip_orders.contains(&o)) {
+            return false;
         }
         true
     }
@@ -277,7 +260,11 @@ mod tests {
     }
 
     fn admits(f: &CollisionFilter, p: &str, dir: bool) -> bool {
-        f.admits(Path::new(p), dir)
+        f.admits(Path::new(p), dir, None)
+    }
+
+    fn admits_at(f: &CollisionFilter, order: usize, p: &str, dir: bool) -> bool {
+        f.admits(Path::new(p), dir, Some(order))
     }
 
     #[test]
@@ -376,14 +363,42 @@ mod tests {
         assert!(admits(&both, "a.txt", false));
 
         let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
-        assert!(admits(&first, "same.txt", false));
-        assert!(!admits(&first, "same.txt", false));
+        assert!(admits_at(&first, 0, "same.txt", false));
+        assert!(!admits_at(&first, 1, "same.txt", false));
         assert!(admits(&first, "a.txt", false));
 
         let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
-        assert!(!admits(&last, "same.txt", false));
-        assert!(admits(&last, "same.txt", false));
-        assert!(!admits(&last, "same.txt", false), "only one remains");
+        // Arrival order must not matter: the filter decides by archive order before extraction.
+        assert!(!admits_at(&last, 0, "same.txt", false));
+        assert!(admits_at(&last, 1, "same.txt", false));
+        assert!(admits(&last, "a.txt", false));
+    }
+
+    #[test]
+    fn identical_duplicates_choose_first_or_last_by_archive_order_not_arrival() {
+        let entries = [ent("same.txt", false), ent("same.txt", false), ent("same.txt", false), ent("other.txt", false)];
+        let conflicts = plan(&entries, true);
+        assert_eq!(conflicts[0].entries.iter().map(|e| e.order).collect::<Vec<_>>(), [0, 1, 2]);
+
+        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst);
+        for order in [2, 0, 1] {
+            assert_eq!(admits_at(&first, order, "same.txt", false), order == 0, "arrival {order}");
+        }
+        assert!(admits_at(&first, 3, "other.txt", false));
+
+        let last = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepLast);
+        for order in [0, 2, 1] {
+            assert_eq!(admits_at(&last, order, "same.txt", false), order == 2, "arrival {order}");
+        }
+        assert!(admits_at(&last, 3, "other.txt", false));
+
+        // Collisions share a folded name; each keeps its own archive position.
+        let mixed = [ent("Same.txt", false), ent("same.txt", false), ent("SAME.TXT", false)];
+        let plan = plan(&mixed, true);
+        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
+        assert_eq!([0, 1, 2].map(|order| admits_at(&first, order, &mixed[order].path, false)), [true, false, false]);
+        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
+        assert_eq!([2, 0, 1].map(|order| admits_at(&last, order, &mixed[order].path, false)), [true, false, false]);
     }
 
     #[test]
@@ -397,6 +412,39 @@ mod tests {
                 assert!(admits(&f, &e.path, e.is_dir), "{choice:?} {}", e.path);
             }
         }
+    }
+
+    #[test]
+    fn parallel_rar_decoder_keeps_the_chosen_identical_duplicate_by_archive_order() {
+        use crate::rar::fixture::{Item, volume};
+        let base = std::env::temp_dir().join(format!("rf-collision-rar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("dupes.rar");
+        let bytes = volume(&[Item::File("same.txt", b"FIRST"), Item::File("same.txt", b"SECOND")], 0, false);
+        std::fs::write(&path, bytes).unwrap();
+        let entries = crate::list_with(&path, &crate::Options::default()).unwrap();
+        assert_eq!(entries.iter().filter(|e| e.path == "same.txt").count(), 2, "{entries:?}");
+        let conflicts = plan(&entries, true);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].entries.iter().map(|e| e.order).collect::<Vec<_>>(), [0, 1]);
+
+        for (i, (choice, want)) in [
+            (CollisionChoice::KeepFirst, &b"FIRST"[..]),
+            (CollisionChoice::KeepLast, &b"SECOND"[..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let filter = CollisionFilter::for_choice(&conflicts, choice);
+            let out = base.join(format!("out{i}"));
+            let mut progress = |_| {};
+            let never = || false;
+            crate::extract_with_plan(&path, &out, &crate::Options::default(), &filter, &mut progress, &never).unwrap();
+            assert_eq!(std::fs::read(out.join("same.txt")).unwrap(), want, "{choice:?}");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "{choice:?}: one copy only");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

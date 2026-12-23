@@ -762,7 +762,7 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveEntry>> {
 /// [`list`] with options (password). Zip names are never encrypted, so a zip lists without a
 /// password; a 7z with encrypted headers fails with [`PasswordError`] when none / a wrong one is given.
 pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
-    list_stored(path, opts).map(without_dot_root)
+    list_stored(path, opts).map(|stored| without_dot_root(stored.into_iter().map(|(_, e)| e).collect()))
 }
 
 /// Drops the leading "./" of member names, and the bare "./" root entry. Windows' `tar -a -cf x.zip .` writes a zip whose every
@@ -788,7 +788,11 @@ fn without_dot_root(entries: Vec<ArchiveEntry>) -> Vec<ArchiveEntry> {
 }
 
 /// [`list_with`] with the names as the archive stores them.
-fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
+///
+/// Each member comes with its position in the archive's full listing. Extraction uses the same
+/// position to pick the archive-first / archive-last entry among identical duplicate names
+/// (issue 5103), independent of parallel decoder scheduling.
+fn list_stored(path: &Path, opts: &Options) -> Result<Vec<(usize, ArchiveEntry)>> {
     let kind = kind_of(path).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &path.display().to_string()))?;
     // opened once: each open reads the archive's whole directory
     let opened = match kind {
@@ -802,14 +806,20 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
             let a = opened.unwrap();
             Ok(a.entries()
                 .iter()
-                .map(|e| ArchiveEntry {
-                    path: own::display_name(e),
-                    size: e.size,
-                    packed: e.packed_size,
-                    is_dir: e.is_dir,
-                    modified_ms: own::mtime(e).map_or(0, mtime_ms),
-                    encrypted: e.encrypted,
-                    is_link: e.is_link,
+                .enumerate()
+                .map(|(i, e)| {
+                    (
+                        i,
+                        ArchiveEntry {
+                            path: own::display_name(e),
+                            size: e.size,
+                            packed: e.packed_size,
+                            is_dir: e.is_dir,
+                            modified_ms: own::mtime(e).map_or(0, mtime_ms),
+                            encrypted: e.encrypted,
+                            is_link: e.is_link,
+                        },
+                    )
                 })
                 .collect())
         }
@@ -818,38 +828,47 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
             let mut out = Vec::with_capacity(za.len());
             for i in 0..za.len() {
                 let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
-                out.push(ArchiveEntry {
-                    path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
-                    size: f.size(),
-                    packed: f.compressed_size(),
-                    is_dir: f.is_dir(),
-                    modified_ms: zip_mtime(f.last_modified()).map_or(0, mtime_ms),
-                    encrypted: f.encrypted(),
-                    is_link: f.is_symlink(),
-                });
+                out.push((
+                    i,
+                    ArchiveEntry {
+                        path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
+                        size: f.size(),
+                        packed: f.compressed_size(),
+                        is_dir: f.is_dir(),
+                        modified_ms: zip_mtime(f.last_modified()).map_or(0, mtime_ms),
+                        encrypted: f.encrypted(),
+                        is_link: f.is_symlink(),
+                    },
+                ));
             }
             Ok(out)
         }
-        Kind::SevenZ if opened.is_some() => Ok(own_entries(&opened.unwrap())),
+        Kind::SevenZ if opened.is_some() => Ok(own_entries(&opened.unwrap()).into_iter().enumerate().collect()),
         Kind::SevenZ => {
             let ar = open_7z_archive(path, opts)?;
             Ok(ar
                 .files
                 .iter()
-                .filter(|e| !e.is_anti_item)
-                .map(|e| ArchiveEntry {
-                    path: e.name.clone(),
-                    size: if e.is_directory { 0 } else { e.size },
-                    packed: e.compressed_size,
-                    is_dir: e.is_directory,
-                    modified_ms: nt_mtime(e).map_or(0, mtime_ms),
-                    encrypted: false,
-                    is_link: e.has_windows_attributes && e.windows_attributes & REPARSE_POINT != 0,
+                .enumerate()
+                .filter(|(_, e)| !e.is_anti_item)
+                .map(|(i, e)| {
+                    (
+                        i,
+                        ArchiveEntry {
+                            path: e.name.clone(),
+                            size: if e.is_directory { 0 } else { e.size },
+                            packed: e.compressed_size,
+                            is_dir: e.is_directory,
+                            modified_ms: nt_mtime(e).map_or(0, mtime_ms),
+                            encrypted: false,
+                            is_link: e.has_windows_attributes && e.windows_attributes & REPARSE_POINT != 0,
+                        },
+                    )
                 })
                 .collect())
         }
-        Kind::Rar => rar::list(path, opts),
-        Kind::Iso => iso::list(path, opts),
+        Kind::Rar => Ok(rar::list(path, opts)?.into_iter().enumerate().collect()),
+        Kind::Iso => Ok(iso::list(path, opts)?.into_iter().enumerate().collect()),
         k if is_tar(k) => {
             let mut out = Vec::new();
             let counter = Rc::new(Cell::new(0));
@@ -870,15 +889,19 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
                 if name.is_empty() || name == "." {
                     continue;
                 }
-                out.push(ArchiveEntry {
-                    path: name.to_string(),
-                    size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
-                    packed: 0,
-                    is_dir: t.is_dir(),
-                    modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
-                    encrypted: false,
-                    is_link: false,
-                });
+                let i = out.len();
+                out.push((
+                    i,
+                    ArchiveEntry {
+                        path: name.to_string(),
+                        size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
+                        packed: 0,
+                        is_dir: t.is_dir(),
+                        modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
+                        encrypted: false,
+                        is_link: false,
+                    },
+                ));
             }
             Ok(out)
         }
@@ -894,15 +917,18 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
                     if n > LIST_DECODE_MAX { 0 } else { n }
                 }
             };
-            Ok(vec![ArchiveEntry {
-                path: single_name(path),
-                size,
-                packed,
-                is_dir: false,
-                modified_ms: meta.modified().map_or(0, mtime_ms),
-                encrypted: false,
-                is_link: false,
-            }])
+            Ok(vec![(
+                0,
+                ArchiveEntry {
+                    path: single_name(path),
+                    size,
+                    packed,
+                    is_dir: false,
+                    modified_ms: meta.modified().map_or(0, mtime_ms),
+                    encrypted: false,
+                    is_link: false,
+                },
+            )])
         }
     }
 }
@@ -1071,9 +1097,9 @@ impl<'a> Extractor<'a> {
         if (self.cancelled)() { Err(Cancelled.into()) } else { Ok(()) }
     }
 
-    fn dir(&mut self, rel: &Path, display: &str) -> Result<()> {
+    fn dir(&mut self, rel: &Path, display: &str, order: Option<usize>) -> Result<()> {
         self.check_cancel()?;
-        if !self.only.wants(rel) || !self.collision.admits(rel, true) {
+        if !self.only.wants(rel) || !self.collision.admits(rel, true, order) {
             return Ok(());
         }
         let target = self.dest.join(self.unlinked(rel, true)?);
@@ -1083,9 +1109,9 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>) -> Result<()> {
+    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>, order: Option<usize>) -> Result<()> {
         self.check_cancel()?;
-        if !self.only.wants(rel) || !self.collision.admits(rel, false) {
+        if !self.only.wants(rel) || !self.collision.admits(rel, false, order) {
             // Read past it in chunks. Some readers expect each member to be consumed.
             // WHY (issue 1951): one copy to the sink never asked about cancel. Copying
             // one member out of a solid archive could decode a huge skipped member
@@ -1297,20 +1323,21 @@ fn extract_asking_inner(
     if let Some(resolve) = resolve.as_deref_mut()
         && !is_tar(kind)
         && !matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2)
-        && let Ok(entries) = list_with(archive, opts)
+        && let Ok(stored) = list_stored(archive, opts)
     {
         let only = Only::new(opts);
-        let related: Vec<ArchiveEntry> = entries
+        let related: Vec<(usize, &ArchiveEntry)> = stored
             .iter()
-            .filter(|e| !e.is_link && sanitize(&e.path).ok().flatten().is_some_and(|rel| only.wants(&rel)))
-            .cloned()
+            .filter_map(|(order, e)| {
+                (!e.is_link && sanitize(&e.path).ok().flatten().is_some_and(|rel| only.wants(&rel))).then_some((*order, e))
+            })
             .collect();
-        let conflicts = collision::plan(&related, cfg!(windows));
+        let conflicts = collision::plan_ordered(&related, cfg!(windows));
         if !conflicts.is_empty() {
             let choice = resolve(&conflicts).ok_or(Cancelled)?;
             filter = collision::CollisionFilter::for_choice(&conflicts, choice);
         }
-        listed = Some(entries);
+        listed = Some(without_dot_root(stored.into_iter().map(|(_, e)| e).collect()));
     }
     let own = own_dir(archive, into);
     let one_file = matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2);
@@ -1665,10 +1692,10 @@ fn extract_zip(
             ex.stats.links_skipped += 1;
             Ok(())
         } else if f.is_dir() {
-            ex.dir(&rel, &name)
+            ex.dir(&rel, &name, Some(i))
         } else {
             let mt = zip_mtime(f.last_modified());
-            ex.file(&rel, &name, &mut f, mt)
+            ex.file(&rel, &name, &mut f, mt, Some(i))
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
@@ -1750,6 +1777,16 @@ fn extract_7z(
         return Err(PasswordError::Required.into());
     }
     let mut reader = sevenz_rust2::ArchiveReader::from_archive(ar, open_source(archive)?, sz_password(opts));
+    // `for_each_entries` visits blocks (and then empty members) in decoder order, not listing
+    // order. The callback entry points into `archive.files`, so recover its archive position
+    // for KeepFirst / KeepLast among identical duplicate names (issue 5103).
+    let file_order: std::collections::HashMap<usize, usize> = reader
+        .archive()
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e as *const _ as usize, i))
+        .collect();
     let mut total = 0u64;
     for e in &reader.archive().files {
         sanitize(&e.name)?;
@@ -1769,9 +1806,9 @@ fn extract_7z(
                 ex.stats.skipped += 1;
                 ex.stats.links_skipped += 1;
             } else if e.is_directory {
-                ex.dir(&rel, &e.name)?;
+                ex.dir(&rel, &e.name, file_order.get(&(e as *const _ as usize)).copied())?;
             } else {
-                ex.file(&rel, &e.name, r, nt_mtime(e))?;
+                ex.file(&rel, &e.name, r, nt_mtime(e), file_order.get(&(e as *const _ as usize)).copied())?;
             }
             Ok(())
         };
@@ -1817,7 +1854,7 @@ fn extract_tar(
             let mt = e.header().mtime().ok().and_then(tar_mtime);
             if t.is_dir() {
                 if let Some(rel) = sanitize(&name)? {
-                    ex.dir(&rel, &name)?;
+                    ex.dir(&rel, &name, None)?;
                 }
             } else if t.is_file() || t.is_contiguous() {
                 let Some(rel) = sanitize(&name)? else { continue };
@@ -1829,7 +1866,7 @@ fn extract_tar(
                 // (one that replaces a file is written below: the pool only writes new ones)
                 if size <= parwrite::SMALL && !ex.only.settle(&rel, PathBuf::new()).1 {
                     // (small files bypass Extractor::file, so the collision choice is applied here)
-                    if !collision.admits(&rel, false) {
+                    if !collision.admits(&rel, false, None) {
                         continue;
                     }
                     ex.check_cancel()?;
@@ -1847,7 +1884,7 @@ fn extract_tar(
                     ex.emit(&name, false);
                     pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt)?;
                 } else {
-                    ex.file(&rel, &name, &mut e, mt)?;
+                    ex.file(&rel, &name, &mut e, mt, None)?;
                 }
             } else if t.is_symlink() || t.is_hard_link() {
                 sanitize(&name)?;
@@ -1884,7 +1921,7 @@ fn extract_single(
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context(crate::tr::tr("Geçersiz dosya adı"))?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok())?;
+    ex.file(&rel, &name, &mut s, meta.modified().ok(), None)?;
     ex.emit("", true);
     Ok(ex.stats)
 }

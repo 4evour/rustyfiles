@@ -92,6 +92,10 @@ struct Shared<'a> {
     relinked: Mutex<std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>>,
     /// Members left out by the collision choice made before extraction (issue 5103).
     collision: crate::collision::CollisionFilter,
+    /// The archive's entry slice, so each sink call can recover the member's archive position.
+    /// `extract_parallel` hands `begin` references into this same slice from any worker thread.
+    entry_base: usize,
+    entry_len: usize,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -211,7 +215,15 @@ impl rarchive::Sink for DiskSink<'_> {
             st.links_skipped += 1;
             return Ok(false);
         }
-        if !self.sh.collision.admits(&rel, e.is_dir) {
+        let order = {
+            let addr = e as *const rarchive::Entry as usize;
+            let stride = std::mem::size_of::<rarchive::Entry>();
+            addr.checked_sub(self.sh.entry_base)
+                .filter(|off| off % stride == 0)
+                .map(|off| off / stride)
+                .filter(|&i| i < self.sh.entry_len)
+        };
+        if !self.sh.collision.admits(&rel, e.is_dir, order) {
             return Ok(false);
         }
         let at = {
@@ -411,6 +423,8 @@ pub(crate) fn extract(
         error: Mutex::new(None),
         relinked: Mutex::new(std::collections::HashMap::new()),
         collision: collision.clone(),
+        entry_base: a.entries().as_ptr() as usize,
+        entry_len: a.entries().len(),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
