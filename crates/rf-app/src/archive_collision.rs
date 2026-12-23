@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::Sender;
 
-use gpui_kit::App;
+use gpui::{App, Window};
 use rf_archive::{CaseConflict, CollisionChoice};
 
 use crate::t;
@@ -18,7 +18,7 @@ pub struct Ask {
 /// which extraction reads as cancelled.
 pub fn prompt(
     conflicts: &[CaseConflict],
-    window: &mut gpui_kit::Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> futures::channel::oneshot::Receiver<usize> {
     const SHOWN: usize = 5;
