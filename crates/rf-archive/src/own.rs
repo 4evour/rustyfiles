@@ -96,6 +96,33 @@ struct Shared<'a> {
     /// `extract_parallel` hands `begin` references into this same slice from any worker thread.
     entry_base: usize,
     entry_len: usize,
+    /// When the reporting thread went into the caller's progress callback, as milliseconds since `born` plus one; 0 while it is not
+    /// in there. See [`Shared::hold`].
+    reporting: AtomicU64,
+    born: std::time::Instant,
+}
+
+/// A progress callback that has not come back for this long is holding the work: the card was paused (issue 5267).
+const HOLD_AFTER_MS: u64 = 150;
+
+impl Shared<'_> {
+    fn now_ms(&self) -> u64 {
+        self.born.elapsed().as_millis() as u64 + 1
+    }
+
+    /// Waits while the progress callback holds the reporting thread, and so the work. WHY (issue 5267): pausing an extraction holds
+    /// the callback (`wait_while_paused` in the app), but here the members are decoded and written by other threads, and only the
+    /// reporting thread waited: the card said paused while the files went on being written. A callback that comes back at once,
+    /// as every ordinary one does, never holds a writer. Cancel ends the wait.
+    fn hold(&self) {
+        loop {
+            let since = self.reporting.load(Ordering::Relaxed);
+            if since == 0 || self.now_ms().saturating_sub(since) < HOLD_AFTER_MS || self.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -130,6 +157,7 @@ impl DiskSink<'_> {
     }
 
     fn check_cancel(&self) -> io::Result<()> {
+        self.sh.hold();
         if self.sh.cancel.load(Ordering::Relaxed) { Err(self.fail(Cancelled.into())) } else { Ok(()) }
     }
 }
@@ -359,6 +387,61 @@ fn room(need: u64, free: Option<u64>) -> Result<()> {
 }
 
 #[cfg(test)]
+mod hold_tests {
+    use super::{HOLD_AFTER_MS, Shared};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    fn shared<'a>(dest: &'a std::path::Path, only: &'a crate::Only) -> Shared<'a> {
+        Shared {
+            dest,
+            only,
+            max: u64::MAX,
+            done: Default::default(),
+            cancel: Default::default(),
+            stats: Default::default(),
+            current: Default::default(),
+            error: Default::default(),
+            relinked: Default::default(),
+            collision: Default::default(),
+            entry_base: 0,
+            entry_len: 0,
+            reporting: Default::default(),
+            born: Instant::now() - Duration::from_secs(10),
+        }
+    }
+
+    #[test]
+    fn a_writer_waits_while_the_progress_callback_is_held_and_not_otherwise() {
+        let only = crate::Only::default();
+        let sh = shared(std::path::Path::new("."), &only);
+        // not reporting, or a report that has just begun: no wait
+        let t = Instant::now();
+        sh.hold();
+        sh.reporting.store(sh.now_ms(), Ordering::Relaxed);
+        sh.hold();
+        assert!(t.elapsed() < Duration::from_millis(HOLD_AFTER_MS), "an ordinary report must not hold a writer");
+        // a callback held for long (a paused card): the writer waits until it comes back
+        sh.reporting.store(sh.now_ms() - HOLD_AFTER_MS - 50, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let t = Instant::now();
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                sh.reporting.store(0, Ordering::Relaxed);
+            });
+            sh.hold();
+            assert!(t.elapsed() >= Duration::from_millis(250), "the writer went on while the card was paused");
+        });
+        // cancel ends the wait at once
+        sh.reporting.store(sh.now_ms() - HOLD_AFTER_MS - 50, Ordering::Relaxed);
+        sh.cancel.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        sh.hold();
+        assert!(t.elapsed() < Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
 mod room_tests {
     use super::room;
 
@@ -425,10 +508,14 @@ pub(crate) fn extract(
         collision: collision.clone(),
         entry_base: a.entries().as_ptr() as usize,
         entry_len: a.entries().len(),
+        reporting: AtomicU64::new(0),
+        born: std::time::Instant::now(),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
+        sh.reporting.store(sh.now_ms(), Ordering::Relaxed);
         progress(Progress { done_bytes: sh.done.load(Ordering::Relaxed), total_bytes: total, current });
+        sh.reporting.store(0, Ordering::Relaxed);
     };
     // a solid archive decodes on one thread, which would also create every file, one by one
     let pool = (a.is_solid() && small > 1).then(|| parwrite::ParWriter::new(parwrite::threads().min(small)));
