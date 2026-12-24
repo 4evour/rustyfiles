@@ -888,6 +888,15 @@ pub struct MenuPrefs {
     pub refresh: bool,
     /// Show the "Show hidden items" item in the context menu.
     pub show_hidden: bool,
+    /// Show "Sort" in the empty space's menu (issue 5203); the toolbar's sort button and the column headers stay.
+    pub sort: bool,
+    /// Show "Group by" there.
+    pub group_by: bool,
+    /// Show "Show disk usage", there and in a folder's own menu.
+    pub disk_usage: bool,
+    /// Show "Copy name" there and in an item's menu. It went with `copy_path` before it had a switch and still does, so whoever
+    /// turned that one off does not get the row back.
+    pub copy_name: bool,
 }
 
 impl Default for MenuPrefs {
@@ -923,6 +932,10 @@ impl Default for MenuPrefs {
             properties: true,
             refresh: true,
             show_hidden: true,
+            sort: true,
+            group_by: true,
+            disk_usage: true,
+            copy_name: true,
         }
     }
 }
@@ -2037,6 +2050,9 @@ pub struct Settings {
     /// The dock's network and volume symbols open our own control centre (on). Off: the old behaviour, they send Win+A (Windows' quick
     /// settings).
     pub dock_own_control_centre: bool,
+    /// Our control centre has a brightness slider for each external monitor (on). Off: external monitors are sent nothing (some
+    /// go black or reconnect when asked over DDC/CI); a laptop's own panel keeps its slider.
+    pub dock_monitor_brightness: bool,
     /// Our control centre's volume slider plays Windows' Default Beep when the volume is changed, as Windows 10's taskbar slider did
     /// (off; PR 1435).
     pub dock_volume_preview_sound: bool,
@@ -2080,8 +2096,9 @@ pub struct Settings {
     /// With auto-hide on: how long the pointer may be away before the dock goes down, in tenths of a second (9 = 0.9 s, as before;
     /// 0 = at once). Pa.One1 on Discord, 2026-12-05: "remove the 1 sec wait after moving cursor away from the taskbar".
     pub dock_autohide_delay: u8,
-    /// With auto-hide on: the dock slides down over the screen's edge and back up instead of vanishing and appearing at once (off).
-    /// Pa.One1 on Discord, 2026-12-05: "Transitions (slide down) in autohide".
+    /// With auto-hide on: the dock slides down over the screen's edge and back up instead of vanishing and appearing at once. On by
+    /// default since 2026-12-24 (the owner: with auto-hide on, the motion should be there). Pa.One1 on Discord, 2026-12-05:
+    /// "Transitions (slide down) in autohide".
     pub dock_autohide_slide: bool,
     /// With a dock on every monitor: the Start button is on the main screen's dock only, and Start (its button, the Windows key, the
     /// corner, a search) always opens there (off; issue 907, as Windows' taskbar can be set).
@@ -2353,7 +2370,7 @@ pub struct Settings {
     /// That turn happened and its notice (`notices`) is still to be shown.
     pub live_wallpaper_notice_due: bool,
     /// A request, taken once: the next time rustyfiles' own desktop starts, it takes the icon positions of Windows' desktop again (as the
-    /// first start does) and clears this. Off by itself afterwards.
+    /// first start does) and clears this. Off by itself afterwards; a copy that fails leaves it on for the start after.
     pub desktop_copy_windows: bool,
 
     // ---- Ferry (sending files to rustyfiles on the network's other devices; Settings -> "Ferry"; crates/rf-nearby and ferry.rs)
@@ -2788,6 +2805,7 @@ impl Default for Settings {
             dock_own_start: true,
             dock_start_icon: String::new(),
             dock_own_control_centre: true,
+            dock_monitor_brightness: true,
             dock_volume_preview_sound: false,
             dock_volume_mixer: false,
             dock_volume_right_click_menu: false,
@@ -2803,7 +2821,7 @@ impl Default for Settings {
             dock_autohide: false,
             dock_autohide_windows: false,
             dock_autohide_delay: 9,
-            dock_autohide_slide: false,
+            dock_autohide_slide: true,
             dock_start_main_only: false,
             dock_calendar_url: String::new(),
             dock_reveal_delay: 0,
@@ -3232,6 +3250,15 @@ pub const DEFAULT_SIDEBAR_WIDTH: f32 = 232.;
 pub const DEFAULT_EXPLORER_SIDEBAR_WIDTH: f32 = 366.;
 
 impl Settings {
+    /// What a hovered Dock icon does: `dock_magnify`, but in Performance mode a plate where it would grow. That mode turns the Dock's
+    /// animations off, so the icons would jump between sizes, and its Settings text promises a Dock that does not move.
+    pub fn dock_hover(&self) -> DockMagnify {
+        match self.dock_magnify {
+            DockMagnify::Subtle | DockMagnify::Full if self.dock_performance => DockMagnify::Highlight,
+            chosen => chosen,
+        }
+    }
+
     pub fn quick_search_file_limit(&self) -> usize {
         self.quick_search_file_limit.clamp(1, crate::MAX_FILE_RESULT_LIMIT)
     }

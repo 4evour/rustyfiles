@@ -792,11 +792,13 @@ fn remove(id: String, cx: &mut App) {
             if id == crate::hyperdrive::ID {
                 return crate::hyperdrive::change_files(|| addons::remove(&id), true);
             }
-            // (it may end the running copy itself, and saves what it has; it is not waited on for more than 5 s)
+            // (it may end the running copy itself, and saves what it has. It is waited on for up to 2 minutes: undoing a change
+            // under HKLM asks through the UAC prompt (HyperTask's Task Manager replacement), and the folder's programs are ended
+            // right after this wait, which ended the prompt's helper before the person had answered it)
             if let (Some(arg), Some(exe)) = (&undo, addons::program(&id))
                 && let Ok(mut child) = std::process::Command::new(&exe).arg(arg).spawn()
             {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
                 while std::time::Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
@@ -860,8 +862,16 @@ fn start_program(exe: std::path::PathBuf, extra: Option<&'static str>, cx: &mut 
     };
     let mut args = vec!["--theme".to_string(), theme.to_string(), "--lang".to_string(), s.language.code().to_string()];
     args.extend(extra.map(str::to_string));
+    // where the whole look is, kept up to date while it runs (docs/addons.md)
+    crate::addon_look::refresh(cx);
+    let look = crate::addon_look::path();
     std::thread::spawn(move || {
-        if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args);
+        if let Some(look) = look {
+            cmd.env("RUSTYFILES_LOOK", look);
+        }
+        if let Err(e) = cmd.spawn() {
             log::warn!("add-on: could not start {}: {e}", exe.display());
         }
     });
@@ -1459,11 +1469,14 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         .focus_visible(move |s| s.border_color(ring))
         .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::SM).text_color(p.text_tertiary))
         .child(mark)
+        // three lines (the user, 2026-12-24: "isim, altında taglar, altında açıklama"): the name, with its downloads; under it its
+        // tags (who makes it, experimental, the systems it runs on); under them what it does, two lines with an ellipsis while the
+        // row is closed, the whole sentence when it is open (issue 3643)
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_0p5()
+                .gap_1()
                 .child(
                     h_flex()
                         .gap_2()
@@ -1471,18 +1484,18 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                         // (a narrow window cuts the numbers at the line's end off; nothing runs under the buttons)
                         .overflow_hidden()
                         .child(div().flex_shrink_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(info.name.clone()))
-                        .child(badges)
                         .children(stats.filter(|_| !open).map(|s| stats_marks(p, s, false))),
                 )
-                // (one line with an ellipsis while the row is closed; opened, the whole sentence, on as many lines as it takes: issue 3643)
+                .child(badges.flex_wrap())
                 .child({
                     let line = div().text_xs().text_color(p.text_secondary);
-                    if open { line } else { line.truncate() }.child(summary(info))
+                    if open { line } else { line.line_clamp(2).text_ellipsis() }.child(summary(info))
                 }),
         )
         .on_click(toggle);
 
-    // where it stands, in a word, and the one thing to do next
+    // At the right, where it stands and what to do with it: installed, its version, its settings and a check for a new version
+    // (or the update itself when there is one); not installed, Install (the user, 2026-12-24).
     let mut stand = h_flex().flex_shrink_0().gap_2().items_center();
     if update {
         stand = stand.child(pill(p, Some(L::ArrowUp), format!("{} {}", t!("Yeni sürüm:"), info.version), true));
@@ -1491,10 +1504,36 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     }
     // (closed only: the opened row has every button at its foot)
     if busy.is_none() && !open {
+        if have.is_some() && has_settings(&id) {
+            let sid = id.clone();
+            stand = stand.child(action(SharedString::from(format!("addon-quick-settings-{id}")), p, t!("Ayarlar"), false, move |_, cx| {
+                // hypersnip has a settings window of its own; every other add-on's settings are in its opened row here
+                if sid == "hypersnip" {
+                    if let Some(exe) = addons::program(&sid) {
+                        start_program(exe, Some("--settings"), cx);
+                    }
+                } else {
+                    state(cx).open = Some(sid.clone());
+                    cx.refresh_windows();
+                }
+            }));
+        }
         if update {
             let i = info.clone();
             stand = stand.child(action(SharedString::from(format!("addon-quick-update-{id}")), p, t!("Güncelle"), true, move |_, cx| install(i.clone(), true, cx)));
-        } else if have.is_none() && available {
+        } else if have.is_some() {
+            // a small round button beside the version, its word in the tooltip (the user: "sadece ikon da olabilir")
+            let checking = state(cx).checking.contains(&id);
+            let up_to_date = state(cx).up_to_date.contains(&id);
+            let cid = id.clone();
+            stand = stand.child(crate::settings_view::icon_button(
+                SharedString::from(format!("addon-quick-check-{id}")),
+                p,
+                if up_to_date && !checking { L::Check } else { L::RefreshCw },
+                if checking { t!("Denetleniyor…") } else if up_to_date { t!("Güncel") } else { t!("Güncellemeleri denetle") },
+                move |_, cx| check_one(cid.clone(), cx),
+            ));
+        } else if available {
             let i = info.clone();
             stand = stand.child(action(SharedString::from(format!("addon-quick-install-{id}")), p, t!("Kur"), true, move |_, cx| install(i.clone(), false, cx)));
         }
@@ -2181,8 +2220,10 @@ mod tests {
         let info = list.addons.iter().find(|i| i.id == "hyperdrive").unwrap();
         assert_eq!(info.name, "hyperdrive");
         assert_eq!(info.license, "MIT");
-        assert_eq!(info.maker(), crate::addons::Maker::Community);
+        // (rustyfiles' own add-on: rclone is the program it downloads and runs)
+        assert_eq!(info.maker(), crate::addons::Maker::Rustyfiles);
         assert!(info.file().is_some());
+        // (rclone.org's own zip: 1.3.4-beta.2 reads this list too and knows only that layout, see addons::package_layout)
         for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
             let file = &info.files[arch];
             let v = &info.version;
