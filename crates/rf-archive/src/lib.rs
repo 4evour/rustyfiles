@@ -1332,10 +1332,12 @@ fn extract_asking_inner(
                 (!e.is_link && sanitize(&e.path).ok().flatten().is_some_and(|rel| only.wants(&rel))).then_some((*order, e))
             })
             .collect();
-        let conflicts = collision::plan_ordered(&related, cfg!(windows));
+        // The filter needs the same destination case rule `plan_ordered` used for its keys.
+        let case_insensitive = cfg!(windows);
+        let conflicts = collision::plan_ordered(&related, case_insensitive);
         if !conflicts.is_empty() {
             let choice = resolve(&conflicts).ok_or(Cancelled)?;
-            filter = collision::CollisionFilter::for_choice(&conflicts, choice);
+            filter = collision::CollisionFilter::for_choice(&conflicts, choice, case_insensitive);
         }
         listed = Some(without_dot_root(stored.into_iter().map(|(_, e)| e).collect()));
     }

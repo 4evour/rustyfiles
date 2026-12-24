@@ -156,16 +156,19 @@ pub(crate) fn plan_ordered(entries: &[(usize, &ArchiveEntry)], case_insensitive:
 pub(crate) struct CollisionFilter {
     /// Exact `(relative path, is directory)` entries to leave out entirely.
     skip: Arc<HashSet<MemberKey>>,
-    /// Folded directory paths that lost to a file: every child below them is left out too.
+    /// Directory keys (folded on case-insensitive destinations, exact spelling on case-sensitive
+    /// ones) that lost to a file: every child below them is left out too.
     skip_dirs: Arc<HashSet<String>>,
     /// Archive positions left out among identical `(path, is directory)` duplicates; the kept
     /// position is the first or last by archive order, never by worker arrival.
     skip_orders: Arc<HashSet<usize>>,
+    /// The destination's case rule, the same one `plan` used to build `skip_dirs`.
+    case_insensitive: bool,
 }
 
 impl CollisionFilter {
-    pub(crate) fn for_choice(conflicts: &[CaseConflict], choice: CollisionChoice) -> Self {
-        let this = Self::default();
+    pub(crate) fn for_choice(conflicts: &[CaseConflict], choice: CollisionChoice, case_insensitive: bool) -> Self {
+        let this = Self { case_insensitive, ..Self::default() };
         if choice == CollisionChoice::KeepBoth {
             return this;
         }
@@ -209,6 +212,7 @@ impl CollisionFilter {
             skip: Arc::new(skip),
             skip_dirs: Arc::new(skip_dirs),
             skip_orders: Arc::new(skip_orders),
+            case_insensitive,
         }
     }
 
@@ -228,7 +232,14 @@ impl CollisionFilter {
                     anc.push('/');
                 }
                 anc.push_str(&part.as_os_str().to_string_lossy());
-                if self.skip_dirs.contains(&anc.to_lowercase()) {
+                // `skip_dirs` holds the same keys `plan` made: folded on a case-insensitive
+                // destination, exact spelling on a case-sensitive one (issue 5103).
+                let dropped = if self.case_insensitive {
+                    self.skip_dirs.contains(&anc.to_lowercase())
+                } else {
+                    self.skip_dirs.contains(anc.as_str())
+                };
+                if dropped {
                     return false;
                 }
             }
@@ -275,14 +286,14 @@ mod tests {
         assert_eq!(paths(&plan[0]), ["icons/appimage.ico", "icons/Appimage.ico"]);
         assert_eq!(plan[0].name, "icons/appimage.ico");
 
-        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth);
+        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth, true);
         assert!(admits(&both, "icons/appimage.ico", false) && admits(&both, "icons/Appimage.ico", false));
 
-        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
+        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst, true);
         assert!(admits(&first, "icons/appimage.ico", false));
         assert!(!admits(&first, "icons/Appimage.ico", false));
 
-        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
+        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast, true);
         assert!(!admits(&last, "icons/appimage.ico", false));
         assert!(admits(&last, "icons/Appimage.ico", false));
     }
@@ -316,12 +327,12 @@ mod tests {
         let group = plan.iter().find(|c| c.name == "icons/appimage.ico").expect("file and folder collide");
         assert_eq!(paths(group), ["icons/Appimage.ico", "icons/Appimage.ico/"]);
 
-        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
+        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst, true);
         assert!(admits(&first, "icons/Appimage.ico", false));
         assert!(!admits(&first, "icons/Appimage.ico", true));
         assert!(!admits(&first, "icons/Appimage.ico/x.txt", false), "children cannot live under the kept file");
 
-        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
+        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast, true);
         assert!(!admits(&last, "icons/Appimage.ico", false));
         assert!(admits(&last, "icons/Appimage.ico", true));
         assert!(admits(&last, "icons/Appimage.ico/x.txt", false));
@@ -334,19 +345,19 @@ mod tests {
         let conflicts = plan(&entries, true);
         assert_eq!(conflicts.len(), 1);
         assert_eq!(paths(&conflicts[0]), ["foo", "foo/"]);
-        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst);
+        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst, true);
         assert!(admits(&first, "foo", false));
         assert!(!admits(&first, "foo/bar.txt", false));
-        let last = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepLast);
+        let last = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepLast, true);
         assert!(!admits(&last, "foo", false));
         assert!(admits(&last, "foo/bar.txt", false));
         // differing case on the child still lies under the kept folder, or below the dropped one
         let mixed = [ent("FOO", false), ent("foo/bar.txt", false)];
         let mixed_plan = plan(&mixed, true);
-        let keep_file = CollisionFilter::for_choice(&mixed_plan, CollisionChoice::KeepFirst);
+        let keep_file = CollisionFilter::for_choice(&mixed_plan, CollisionChoice::KeepFirst, true);
         assert!(admits(&keep_file, "FOO", false));
         assert!(!admits(&keep_file, "foo/bar.txt", false));
-        let keep_dir = CollisionFilter::for_choice(&mixed_plan, CollisionChoice::KeepLast);
+        let keep_dir = CollisionFilter::for_choice(&mixed_plan, CollisionChoice::KeepLast, true);
         assert!(!admits(&keep_dir, "FOO", false));
         assert!(admits(&keep_dir, "foo/bar.txt", false));
     }
@@ -358,16 +369,16 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(paths(&plan[0]), ["same.txt", "same.txt"]);
 
-        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth);
+        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth, true);
         assert!(admits(&both, "same.txt", false) && admits(&both, "same.txt", false));
         assert!(admits(&both, "a.txt", false));
 
-        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
+        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst, true);
         assert!(admits_at(&first, 0, "same.txt", false));
         assert!(!admits_at(&first, 1, "same.txt", false));
         assert!(admits(&first, "a.txt", false));
 
-        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
+        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast, true);
         // Arrival order must not matter: the filter decides by archive order before extraction.
         assert!(!admits_at(&last, 0, "same.txt", false));
         assert!(admits_at(&last, 1, "same.txt", false));
@@ -380,13 +391,13 @@ mod tests {
         let conflicts = plan(&entries, true);
         assert_eq!(conflicts[0].entries.iter().map(|e| e.order).collect::<Vec<_>>(), [0, 1, 2]);
 
-        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst);
+        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst, true);
         for order in [2, 0, 1] {
             assert_eq!(admits_at(&first, order, "same.txt", false), order == 0, "arrival {order}");
         }
         assert!(admits_at(&first, 3, "other.txt", false));
 
-        let last = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepLast);
+        let last = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepLast, true);
         for order in [0, 2, 1] {
             assert_eq!(admits_at(&last, order, "same.txt", false), order == 2, "arrival {order}");
         }
@@ -395,9 +406,9 @@ mod tests {
         // Collisions share a folded name; each keeps its own archive position.
         let mixed = [ent("Same.txt", false), ent("same.txt", false), ent("SAME.TXT", false)];
         let plan = plan(&mixed, true);
-        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst);
+        let first = CollisionFilter::for_choice(&plan, CollisionChoice::KeepFirst, true);
         assert_eq!([0, 1, 2].map(|order| admits_at(&first, order, &mixed[order].path, false)), [true, false, false]);
-        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast);
+        let last = CollisionFilter::for_choice(&plan, CollisionChoice::KeepLast, true);
         assert_eq!([2, 0, 1].map(|order| admits_at(&last, order, &mixed[order].path, false)), [true, false, false]);
     }
 
@@ -407,7 +418,7 @@ mod tests {
         let plan = plan(&entries, true);
         assert!(plan.is_empty(), "{plan:?}");
         for choice in [CollisionChoice::KeepBoth, CollisionChoice::KeepFirst, CollisionChoice::KeepLast] {
-            let f = CollisionFilter::for_choice(&plan, choice);
+            let f = CollisionFilter::for_choice(&plan, choice, true);
             for e in &entries {
                 assert!(admits(&f, &e.path, e.is_dir), "{choice:?} {}", e.path);
             }
@@ -436,7 +447,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let filter = CollisionFilter::for_choice(&conflicts, choice);
+            let filter = CollisionFilter::for_choice(&conflicts, choice, true);
             let out = base.join(format!("out{i}"));
             let mut progress = |_| {};
             let never = || false;
@@ -453,10 +464,42 @@ mod tests {
         let plan = plan(&entries, false);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].name, "same.txt");
-        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth);
+        let both = CollisionFilter::for_choice(&plan, CollisionChoice::KeepBoth, false);
         for p in ["icons/appimage.ico", "icons/Appimage.ico", "same.txt"] {
             assert!(admits(&both, p, false), "{p}");
         }
+    }
+
+    #[test]
+    fn a_dropped_folder_filters_children_with_the_destination_case_rule() {
+        // Case-sensitive: `skip_dirs` keeps the planner's exact spelling. A mixed-case folder
+        // that loses to its file drops its own children, while a differently cased folder stays.
+        let entries = [ent("Foo", false), ent("Foo/child.txt", false), ent("foo/other.txt", false)];
+        let conflicts = plan(&entries, false);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].name, "Foo");
+        assert_eq!(paths(&conflicts[0]), ["Foo", "Foo/"]);
+
+        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst, false);
+        assert!(admits_at(&first, 0, "Foo", false));
+        assert!(!admits_at(&first, 1, "Foo/child.txt", false), "child must leave with the dropped mixed-case folder");
+        assert!(admits_at(&first, 2, "foo/other.txt", false), "a different-case folder is not folded on a case-sensitive host");
+        let last = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepLast, false);
+        assert!(!admits_at(&last, 0, "Foo", false));
+        assert!(admits_at(&last, 1, "Foo/child.txt", false));
+        assert!(admits_at(&last, 2, "foo/other.txt", false));
+
+        // Case-insensitive: both child spellings fold to the same dropped folder.
+        let conflicts = plan(&entries, true);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst, true);
+        assert!(admits_at(&first, 0, "Foo", false));
+        assert!(!admits_at(&first, 1, "Foo/child.txt", false));
+        assert!(!admits_at(&first, 2, "foo/other.txt", false));
+        let last = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepLast, true);
+        assert!(!admits_at(&last, 0, "Foo", false));
+        assert!(admits_at(&last, 1, "Foo/child.txt", false));
+        assert!(admits_at(&last, 2, "foo/other.txt", false));
     }
 
     #[test]
