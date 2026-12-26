@@ -15,6 +15,8 @@ use crate::theme::{self, Palette};
 
 struct Cmd {
     label: &'static str,
+    /// The label as written here, in Turkish: what its English is looked up by ([`english_name`]).
+    source: &'static str,
     keys: &'static str,
     icon: L,
     action: fn() -> Box<dyn Action>,
@@ -22,7 +24,7 @@ struct Cmd {
 
 macro_rules! cmd {
     ($label:expr, $keys:expr, $icon:expr, $act:expr) => {
-        Cmd { label: crate::i18n::t($label), keys: $keys, icon: $icon, action: || Box::new($act) }
+        Cmd { label: crate::i18n::t($label), source: $label, keys: $keys, icon: $icon, action: || Box::new($act) }
     };
 }
 
@@ -48,6 +50,9 @@ fn commands() -> Vec<Cmd> {
         // (in the list so that Settings › Keyboard shortcuts shows them and they can be given other keys: issue 1066)
         cmd!("Sonraki sekme", "Ctrl+Tab", L::ChevronRight, NextTab),
         cmd!("Önceki sekme", "Ctrl+Shift+Tab", L::ChevronLeft, PrevTab),
+        // (no key of their own: whoever wants them on Ctrl+Tab gives them the keys in Settings, issue 5967)
+        cmd!("Son kullanım sırasına göre sonraki sekme", "", L::ChevronRight, NextRecentTab),
+        cmd!("Son kullanım sırasına göre önceki sekme", "", L::ChevronLeft, PrevRecentTab),
         cmd!("Sekmeyi çoğalt", "Ctrl+Shift+K", L::Copy, DuplicateTab),
         cmd!("Diğer sekmeleri kapat", "", L::X, CloseOtherTabs),
         cmd!("Tüm sekmeleri kapat", "", L::X, CloseAllTabs),
@@ -82,6 +87,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Simgeleri büyüt", "Ctrl+=", L::ZoomIn, ZoomIn),
         cmd!("Rafa ekle", "Ctrl+Shift+S", L::Inbox, AddToShelf),
         cmd!("Rafı göster/gizle", "", L::Inbox, ToggleShelf),
+        cmd!("Yer imleri çubuğunu göster/gizle", "", L::Bookmark, ToggleBookmarksBar),
         cmd!("Tam ekran", "F11", L::Maximize, ToggleFullscreen),
         cmd!("Her zaman üstte", "", L::Pin, ToggleAlwaysOnTop),
         cmd!("Kompakt görünüm", "", L::PictureInPicture2, ToggleCompactOverlay),
@@ -106,12 +112,15 @@ fn commands() -> Vec<Cmd> {
         cmd!("Çift panel aç/kapat", "Ctrl+Shift+D", L::Columns2, ToggleDualPane),
         cmd!("Panel değiştir", "F6", L::ArrowLeftRight, SwitchPane),
         cmd!("Panelleri karşılaştır", "Shift+F2", L::GitCompareArrows, ComparePanes),
+        cmd!("Sol panelin sürücüsünü seç", "Alt+F1", L::HardDrive, DrivePickerLeft),
+        cmd!("Sağ panelin sürücüsünü seç", "Alt+F2", L::HardDrive, DrivePickerRight),
         cmd!("Panellerin içeriklerini de karşılaştır", "", L::FileDiff, CompareContents),
         cmd!("Alt klasörleri de karşılaştır aç/kapat", "", L::FolderTree, CompareSubfolders),
         cmd!("Farklı olanları seç", "", L::ListChecks, SelectCompareDifferences),
         cmd!("Bölmeyi yan yana böl", "", L::Columns2, SplitPaneSideBySide),
         cmd!("Bölmeyi üst üste böl", "", L::Rows2, SplitPaneStacked),
         cmd!("Etkin bölmeyi kapat", "Ctrl+Shift+W", L::X, CloseActivePane),
+        cmd!("Klasörü diğer panelde göster", "", L::Columns2, ShowInOtherPane),
         cmd!("Önizleme paneli", "Alt+P", L::PanelRight, TogglePreview),
         cmd!("Kenar çubuğu", "Ctrl+B", L::PanelLeft, ToggleSidebar),
         cmd!("Terminalde aç", "Ctrl+Shift+`", L::SquareTerminal, OpenTerminal),
@@ -121,6 +130,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Klasörü düzenle", "", L::WandSparkles, OrganizeFolder),
         cmd!("Açık / koyu tema", "Ctrl+Alt+T", L::SunMoon, ToggleTheme),
         cmd!("Yeni pencerede aç", "Ctrl+Alt+Enter", L::AppWindow, OpenInNewWindow),
+        cmd!("Yeni sekmede aç", "Shift+Enter", L::SquarePlus, OpenSelectedInNewTab),
         cmd!("Tümünü seç", "Ctrl+A", L::SquareCheck, SelectAll),
         cmd!("Seçimi tersine çevir", "", L::ArrowLeftRight, InvertSelection),
         cmd!("Tüm grupları daralt / genişlet", "Ctrl+Shift+G", L::ChevronsDownUp, ToggleAllGroups),
@@ -156,6 +166,19 @@ pub fn shortcut_entries() -> Vec<(&'static str, &'static str, String)> {
             (c.label, c.keys, name)
         })
         .collect()
+}
+
+/// A command's English name, by its action's short name. (not `i18n::english_of` its label: in German "Aktualisieren" is both Refresh
+/// and Update, and that one gives either)
+pub fn english_name(action: &str) -> &'static str {
+    static NAMES: std::sync::LazyLock<std::collections::HashMap<String, &'static str>> = std::sync::LazyLock::new(|| {
+        let english: std::collections::HashMap<_, _> = rf_i18n::i18n_en::EN.iter().copied().collect();
+        commands()
+            .into_iter()
+            .map(|c| ((c.action)().name().rsplit("::").next().unwrap_or_default().to_string(), english.get(c.source).copied().unwrap_or("")))
+            .collect()
+    });
+    NAMES.get(action).copied().unwrap_or("")
 }
 
 pub enum PaletteEvent {

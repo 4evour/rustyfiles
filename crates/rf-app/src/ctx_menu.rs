@@ -87,6 +87,39 @@ fn ready_first(v: MenuFirst) -> oneshot::Receiver<MenuFirst> {
     rx
 }
 
+/// The kinds of menu whose "Show more options" had something the last time it was filled (see [`more_kind`]).
+static MORE_SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// What a menu is for, as far as "Show more options" goes: the folder's background, or items by extension (the shell's commands
+/// depend on the type; a folder and a file without an extension are one kind, as the disk is not asked on the interface thread).
+fn more_kind(background: bool, items: &[PathBuf]) -> String {
+    if background {
+        return "<background>".into();
+    }
+    match items {
+        [one] => one.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "<none>".into()),
+        _ => "<several>".into(),
+    }
+}
+
+/// Keeps what the shell answered for `kind`, for the next menu of that kind.
+fn remember_more(kind: String, has_items: bool) {
+    let mut seen = MORE_SEEN.lock();
+    if has_items {
+        seen.insert(kind);
+    } else {
+        seen.remove(&kind);
+    }
+}
+
+/// Whether "Show more options" waits outside the menu until its items come. Not where this kind had items the last time: the
+/// row then popped in after the menu was already on the screen, whenever the shell took longer than `SHELL_WAIT` (issue 5948).
+/// With the shell's items listed in the menu itself (`inline`) there is no row to show early.
+fn hold_more(inline: bool, kind: &str) -> bool {
+    inline || !MORE_SEEN.lock().contains(kind)
+}
+
 /// What the shell's worker gives for a menu: the classic menu (session, items), Windows 11's packaged commands.
 type MenuFirst = (Result<(u64, Vec<ShellItem>), String>, Vec<Packaged>);
 /// The submenus the worker left for later, filled right after: (`ShellItem::deferred`, items).
@@ -175,7 +208,8 @@ impl FolderView {
                 if self.selected.len() == 1 {
                     menu.items.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.begin_rename(w, cx))).hint("F2"));
                 }
-                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(false, w, cx))).hint("Del"));
+                // (Shift held at the click deletes for good, as Shift+Del does: Discord 2026-12-25)
+                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).hint("Del"));
             }
             if background || self.selected_is_single_dir() {
                 menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
@@ -261,8 +295,15 @@ impl FolderView {
         // there are none (issue 368), and is added (or, with the shell's items in the menu itself, replaced by them) when something
         // comes after all. It is taken out before the menu's window is made: taken out after, the window opened with its height and
         // then shrank (issues 4146, 4058: it was held back only where it had come back empty the last time for the same kind of
-        // item, so the first menu of each kind opened with it and changed size).
-        let menu_view = fluent_menu::show_context_holding(menu, pos, "more", window, cx);
+        // item, so the first menu of each kind opened with it and changed size). Where this kind of item had some the last time,
+        // the row is there from the start (issue 5948).
+        let more_key = more_kind(background, &items);
+        let inline_more = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+        let menu_view = if hold_more(inline_more, &more_key) {
+            fluent_menu::show_context_holding(menu, pos, "more", window, cx)
+        } else {
+            fluent_menu::show_context(menu, pos, window, cx)
+        };
         // The user's own programs for the first selected file's type (Settings > File types): read with their icons
         // on the Open with task below, never on the UI thread (a registry read here would stall the click).
         let send_to = !background && send_to_fits(&items, cx);
@@ -288,11 +329,12 @@ impl FolderView {
         // background task as the handlers: `programs_for` is a registry read, `get_image` a
         // shell call, and neither may run on the UI executor this coroutine runs on.
         let ow_first = if background { None } else { items.first().cloned() };
+        let ow_only = ow_ext.as_deref().is_some_and(|e| rf_core::openrules::only_these(&rf_win::openrules::rules(), e.trim_start_matches('.')));
         let others_ext = ow_ext.clone();
         cx.spawn(async move |_, cx| {
             let (apps, own, others) = cx
                 .background_spawn(async move {
-                    let apps = rx_ow.await.unwrap_or_default();
+                    let mut apps = rx_ow.await.unwrap_or_default();
                     let own: Vec<OwnProgram> = ow_first
                         .map(|f| rf_win::openrules::programs_for(&f))
                         .unwrap_or_default()
@@ -302,6 +344,10 @@ impl FolderView {
                             (program, icon)
                         })
                         .collect();
+                    // the user wants their own list alone for this type (issue 2970)
+                    if ow_only && !own.is_empty() {
+                        apps.clear();
+                    }
                     // Linux has no chooser to hand "Choose another app" to: its programs are a submenu, read here too
                     #[cfg(target_os = "linux")]
                     let others = others_ext.as_deref().map(rf_win::openwith::other_apps).unwrap_or_default();
@@ -382,6 +428,9 @@ impl FolderView {
                     packaged.retain(|p| !rf_win::pkgverbs::is_windows_terminal_family(&p.family));
                 }
                 let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
+                if let Pending::Ready(v) = &more {
+                    remember_more(more_key, !v.is_empty());
+                }
                 let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
@@ -479,7 +528,7 @@ impl FolderView {
             .key('p'),
             Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), true, act(me, |v, w, cx| v.rename_selection(w, cx))).key('m'),
             Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(false, w, cx))).key('d'),
+            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).key('d'),
             Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).key('r'),
         ];
         // (Share is Windows' share sheet: Linux has none, and the button did nothing there)
@@ -516,14 +565,15 @@ impl FolderView {
                     self.images.update(cx, |images, cx| images.shell_icon_ui(&parsing, 16, cx))
                 })
                 .map(MenuIcon::Image)
-                // Settings › "Windows' icons while pictures load": while that one is on its way, the icon its row shows (one per type,
-                // most often at hand already), or none; never ours
+                // while that one is on its way, the icon its row shows, which is most often at hand already (issues 3393, 3571: the
+                // menu is built once, so its first opening showed a plain outline); with Settings › "Windows' icons while pictures
+                // load", none rather than ours when the row has none either
                 .or_else(|| {
-                    let first_is_dir = single_dir || items.first().is_some_and(|p| p.is_dir());
-                    if !crate::settings::windows_placeholder_icons_for(first_is_dir) {
-                        return None;
+                    if let Some(img) = items.first().and_then(|p| self.row_icon_of(p, cx)) {
+                        return Some(MenuIcon::Image(img));
                     }
-                    Some(items.first().and_then(|p| self.row_icon_of(p, cx)).map(MenuIcon::Image).unwrap_or(MenuIcon::None))
+                    let first_is_dir = single_dir || items.first().is_some_and(|p| p.is_dir());
+                    crate::settings::windows_placeholder_icons_for(first_is_dir).then_some(MenuIcon::None)
                 })
                 .unwrap_or_else(|| {
                     if single_dir {
@@ -572,7 +622,7 @@ impl FolderView {
                     Some(ix) if !mp.open_in_background_tab => {
                         v[ix] = v[ix].clone().side(L::SquarePlus, t!("Yeni sekmede aç"), false, run)
                     }
-                    _ => v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), run)),
+                    _ => v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), run).hint(crate::keymap_editor::menu_keys("Shift+Enter", cx))),
                 }
             }
             if mp.open_in_background_tab {
@@ -814,26 +864,34 @@ impl FolderView {
             v.push(Item::action(t!("Yazı tipini yükle"), icon(L::Type), move |w, cx| {
                 let fonts = fonts.clone();
                 let title = format!("{} {}", t!("Yazı tipi yükleniyor:"), crate::i18n::items(fonts.len()));
-                crate::status_center::start_with(cx, title, move |_| {
-                    for f in &fonts {
+                crate::status_center::start_with(cx, title, move |t| {
+                    let total = fonts.len() as u32;
+                    let installed = fonts.iter().enumerate().try_for_each(|(done, f)| {
+                        // Cancel stops between two fonts (issue 5672)
+                        if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        (t.on_progress)(total, done as u32, f.file_name().map(|n| n.to_string_lossy().into_owned()));
                         // (a font inside an archive is installed from a copy extracted first)
                         let real = if f.exists() { Some(f.clone()) } else { crate::archive_view::real_copy(f) };
                         let real = real.ok_or_else(|| anyhow::anyhow!("{}", t!("Arşivden çıkarılamadı")))?;
-                        rf_win::fileactions::install_font_for_user(&real)?;
-                    }
-                    Ok(true)
+                        rf_win::fileactions::install_font_for_user(&real).map(drop)
+                    });
+                    // (also after a failure: the fonts before it are installed)
+                    rf_win::fileactions::fonts_changed();
+                    installed.map(|()| !t.cancel.load(std::sync::atomic::Ordering::Relaxed))
                 }, None);
                 let _ = w;
             }));
         }
-        // Print, for files Windows has a print command for (issue 1125; a switch in Settings, off by default). Looked up for a short
-        // selection only: each file's type is asked.
-        if mp.print && !in_archive && !items.is_empty() && items.len() <= 32 && items.iter().all(|p| p.is_file() && rf_win::fileactions::has_verb(p, "print")) {
+        // Print, for files a program on this PC has a print command for (issue 1125; a switch in Settings, off by default). Looked up
+        // for a short selection only: each file's type is asked.
+        if mp.print && !in_archive && !items.is_empty() && items.len() <= 32 && items.iter().all(|p| p.is_file() && rf_win::fileactions::can_print(p)) {
             let files = items.to_vec();
             v.push(Item::action(t!("Yazdır"), icon(L::Printer), move |_, _| {
                 let files = files.clone();
                 rf_win::sta::run(move |owner| {
-                    if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::Items(files), "print", cursor()) {
+                    if let Err(e) = rf_win::fileactions::print(owner, files, cursor()) {
                         log::warn!("print: {e:#}");
                     }
                 });
@@ -866,31 +924,14 @@ impl FolderView {
             && crate::addons::installed(crate::hyperdownload::ID).is_some()
         {
             let file = items[0].clone();
-            v.push(Item::action(t!("HyperDownload ile indir"), icon(L::Download), move |_, cx| {
+            v.push(Item::action(t!("hyperdownload ile indir"), icon(L::Download), move |_, cx| {
                 let dir = file.parent().map(|d| d.to_path_buf()).unwrap_or_default();
                 crate::hyperdownload::download_torrent(file.clone(), dir, cx)
             }));
         }
         let extract_from = v.len();
         if mp.compress && !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
-            use crate::status_center::ExtractTo;
-            let list = items.to_vec();
-            let sub_items = extract_menu(items);
-            // a click on "Çıkar" itself extracts at once, as a click on "Sıkıştır" compresses (Settings › Files and folders)
-            use crate::settings::QuickExtract as X;
-            let quick = match cx.global::<crate::settings::Settings>().quick_extract {
-                X::Menu => None,
-                X::Named => Some(ExtractTo::Named),
-                X::Smart => Some(ExtractTo::Smart),
-                X::Here => Some(ExtractTo::Here),
-            };
-            v.push(match quick {
-                Some(to) => {
-                    let list = list.clone();
-                    Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, move |_, cx| crate::status_center::extract_to(cx, list.clone(), to.clone()))
-                }
-                None => Item::sub(t!("Çıkar"), icon(L::FolderOutput), sub_items),
-            });
+            v.push(extract_item(items, cx));
         }
         raise(&mut v, extract_from, &mut type_at);
         // in a tag's view: take that tag off here, without going to the item's folder (issue 469)
@@ -906,6 +947,16 @@ impl FolderView {
         }
         if mp.tags && !in_archive {
             v.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
+            // outside a tag's view, where "Remove tag" already takes that one tag off (issue 4904)
+            if !matches!(self.location(), rf_core::history::Location::Tag(_))
+                && cx.global::<crate::tags::Tags>().0.any_tagged(items)
+            {
+                let paths = items.to_vec();
+                v.push(Item::action(t!("Tüm etiketleri kaldır"), icon(L::Tag), act(me, move |_, _, cx| {
+                    crate::tags::update(cx, |t| t.clear(&paths));
+                    cx.notify();
+                })));
+            }
         }
         if mp.select {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true, self.is_compared(), cx)));
@@ -1022,11 +1073,26 @@ impl FolderView {
         let mut v: Vec<Item> = Vec::new();
         v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
         if mp.sort {
-            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
+            let mut sort_menu = sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx));
+            if self.can_pin_folder_layout(cx) {
+                sort_menu.push(Item::Separator);
+                sort_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_menu));
         }
         if mp.group_by {
             let mut group_menu = group_items(me, group, self.items_have_paths());
             group_menu.extend(self.property_group_items(me, cx));
+            if self.can_pin_folder_layout(cx) {
+                group_menu.push(Item::Separator);
+                group_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
             v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
         }
         if mp.refresh {
@@ -1054,6 +1120,11 @@ impl FolderView {
         // HyperDownload installed: a link downloaded into this folder (it was only in the command palette)
         if !in_archive && !rf_win::ftp::is_remote(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
             v.push(Item::action(t!("Bağlantıdan indir…"), icon(L::Download), act(me, |v, w, cx| v.download_from_link(w, cx))));
+        }
+        // the other pane to this folder (issue 2881); a folder's own menu has "Open in other pane" for the folder clicked
+        if self.dual {
+            let here = self.location().clone();
+            v.push(Item::action(t!("Klasörü diğer panelde göster"), icon(L::Columns2), act(me, move |_, _, cx| cx.emit(FolderEvent::OpenInOtherPane(here.clone())))));
         }
         let d = dir.to_path_buf();
         // (the switches that take these out of an item's menu take them out of the empty space's too)
@@ -1141,7 +1212,7 @@ impl FolderView {
     }
 }
 
-/// The "Open in terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
+/// The "Open in Terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
 /// terminal to open (`rf_linux::shell::open_terminal_admin` fails), so there the row stands alone.
 fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
     if cfg!(target_os = "linux") {
@@ -1507,6 +1578,20 @@ impl FolderView {
                 if !cx.global::<crate::settings::Settings>().sync_layout && matches!(self.location(), Location::Path(_) | Location::Shell { .. }) {
                     v.push(Item::Separator);
                     v.push(Item::action(t!("Tüm klasörler için varsayılan yap"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
+                    // this folder's layout and columns as the default its subfolders open with
+                    // (issue 3590); the remove is offered only where this folder has a default of its own
+                    v.push(Item::action(t!("Alt klasörler için varsayılan yap"), icon(L::FolderTree), act(&me, |v, _, cx| v.make_folder_default(cx))));
+                    if let Some(p) = self.location().path() {
+                        if crate::layouts::own_default(p, cx).is_some() {
+                            v.push(Item::action(t!("Klasör varsayılanını kaldır"), icon(L::FolderX), act(&me, |v, _, cx| v.remove_folder_default(cx))));
+                        }
+                    }
+                } else if self.can_pin_folder_layout(cx) {
+                    v.push(Item::Separator);
+                    v.push(
+                        Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                            .checked(self.is_folder_layout_pinned(cx)),
+                    );
                 }
                 v
             }
@@ -1758,6 +1843,12 @@ fn audio_convert_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) ->
             })
         })
         .collect();
+    // the format the files are in already, with its options first, as for pictures (issue 2847: an MP3 at a lower bitrate)
+    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    if let Some(own) = rf_convert::audio_own_format(exts.iter().map(String::as_str)) {
+        let items = items.to_vec();
+        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileMusic), move |window, cx| audio_options_dialog(items.clone(), own, window, cx)));
+    }
     rows.push(Item::Separator);
     rows.push(Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false));
     rows
@@ -2019,6 +2110,13 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
             })
         })
         .collect();
+    // the format the files are in already (issue 2847: a smaller JPEG of a JPEG). It always asks for the options first, hence the "…":
+    // at the usual ones the copy would only be the same again, a little worse
+    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    if let Some(own) = rf_convert::picture_own_format(exts.iter().map(String::as_str)) {
+        let items = items.to_vec();
+        rows.push(Item::action(format!("{}…", own.label()), icon(L::FileImage), move |window, cx| convert_options_dialog(items.clone(), own, window, cx)));
+    }
     rows.push(Item::Separator);
     rows.push(Item::action(t!("Shift+tık: seçenekler"), MenuIcon::None, |_, _| {}).enabled(false));
     rows
@@ -2171,6 +2269,18 @@ pub(crate) fn compress_menu(items: &[PathBuf]) -> Vec<Item> {
     .collect()
 }
 
+/// Where a click on "Çıkar" extracts to: `None` when it only opens the submenu.
+pub(crate) fn quick_extract_to(q: crate::settings::QuickExtract) -> Option<crate::status_center::ExtractTo> {
+    use crate::settings::QuickExtract as X;
+    use crate::status_center::ExtractTo;
+    match q {
+        X::Menu => None,
+        X::Named => Some(ExtractTo::Named),
+        X::Smart => Some(ExtractTo::Smart),
+        X::Here => Some(ExtractTo::Here),
+    }
+}
+
 /// The "Çıkar" submenu for archives `items`: here, smartly, into a folder of its name, or to a folder chosen. Also the toolbar's
 /// Extract button's menu (discussion 677).
 fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
@@ -2193,6 +2303,22 @@ fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
         act(named, L::FolderInput, ExtractTo::Named),
         Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, pick.clone())),
     ]
+}
+
+/// The "Çıkar" row for archives `items`: the submenu above, and a click on the row itself extracts at once, as a click on "Sıkıştır"
+/// compresses (Settings › Files and folders). In a file window's menu and in the desktop's.
+pub(crate) fn extract_item(items: &[PathBuf], cx: &App) -> Item {
+    use crate::settings::QuickExtract as X;
+    use crate::status_center::ExtractTo;
+    let sub_items = extract_menu(items);
+    let to = match cx.global::<crate::settings::Settings>().quick_extract {
+        X::Menu => return Item::sub(t!("Çıkar"), icon(L::FolderOutput), sub_items),
+        X::Named => ExtractTo::Named,
+        X::Smart => ExtractTo::Smart,
+        X::Here => ExtractTo::Here,
+    };
+    let list = items.to_vec();
+    Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, move |_, cx| crate::status_center::extract_to(cx, list.clone(), to.clone()))
 }
 
 /// What a click on "Sıkıştır" makes: `None` when it only opens the submenu (or RAR is chosen and WinRAR is gone).
@@ -2319,14 +2445,15 @@ pub(crate) fn open_terminal_on_click(d: PathBuf, m: &Modifiers) {
     if wants_admin_terminal(m) { open_terminal_admin(d) } else { open_terminal(d) }
 }
 
-/// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
+/// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut"; "<name>.lnk" with Settings › Short names
+/// for new shortcuts.
 fn create_shortcuts(items: Vec<PathBuf>) {
     std::thread::spawn(move || {
         rf_win::shell::ensure_com();
         let mut made = Vec::new();
         for target in items {
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
-            let base = format!("{} - {}", name.to_string_lossy(), t!("Kısayol"));
+            let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| format!("{} - {}", name.to_string_lossy(), t!("Kısayol")));
             let mut link = parent.join(format!("{base}.lnk"));
             let mut n = 2;
             while link.exists() {
@@ -2461,9 +2588,19 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
     Pending::Ready(Rc::new(items))
 }
 
+/// Whether the entry `saved` in `hidden_commands` hides the command listed as `key`. An entry saved while a damaged name was
+/// still shown as is ("�� emeditor ��", issue 5498) hides the command under its readable name too.
+pub(crate) fn hides(saved: &str, key: &str) -> bool {
+    let readable = rf_win::ctxmenu::readable_label(saved);
+    saved == key || (readable != saved && plain_title(readable) == key)
+}
+
 /// Whether `it` is one of the commands hidden one by one in Settings › Menu (`hidden_commands`).
 fn is_hidden_command(it: &Item, prefs: &crate::settings::MenuPrefs, names: &[String]) -> bool {
-    item_title(it).is_some_and(|t| prefs.hidden_commands.contains(&command_key(&t, names).0))
+    item_title(it).is_some_and(|t| {
+        let key = command_key(&t, names).0;
+        prefs.hidden_commands.iter().any(|h| hides(h, &key))
+    })
 }
 
 /// The shell's rows of a sidebar entry's menu without the commands hidden one by one. WHY (Discord thread 1581357513176125450): a
@@ -2731,7 +2868,7 @@ mod terminal_tests {
 
 #[cfg(test)]
 mod program_commands_tests {
-    use super::{Packaged, item_title, plain_title, with_packaged, without_hidden_commands};
+    use super::{Packaged, command_key, hides, item_title, plain_title, with_packaged, without_hidden_commands};
     use crate::fluent_menu::{Item, MenuIcon, Pending};
     use crate::settings::{MenuPrefs, ProgramCommands};
     use std::rc::Rc;
@@ -2741,6 +2878,20 @@ mod program_commands_tests {
             Pending::Ready(v) => v.iter().map(|it| item_title(it).unwrap_or_else(|| "-".into())).collect(),
             _ => vec!["(not ready)".into()],
         }
+    }
+
+    #[test]
+    fn a_command_hidden_under_its_damaged_name_stays_hidden() {
+        // issue 5498: the menu listed "�� EmEditor... ��" and Settings saved that; the row now reads "EmEditor..."
+        let saved = command_key("\u{FFFD}\u{FFFD} EmEditor... \u{FFFD}\u{FFFD}", &[]).0;
+        let prefs = MenuPrefs { hidden_commands: vec![saved.clone()], ..Default::default() };
+        let rows = vec![Item::action("EmEditor...", MenuIcon::None, |_, _| {}), Item::action("Hashes", MenuIcon::None, |_, _| {})];
+        assert_eq!(titles(&Pending::Ready(Rc::new(without_hidden_commands(rows, &prefs, &[])))), ["Hashes"]);
+        // Settings tells it is the same command, so a click on it shows it again
+        assert!(hides(&saved, "emeditor"));
+        assert!(!hides(&saved, "hashes"));
+        // damage inside a name is part of it, as before
+        assert!(!hides("em\u{FFFD}editor", "emeditor"));
     }
 
     #[test]
@@ -3205,9 +3356,24 @@ impl FolderView {
             // view, sort and group on the folder background, as in a disk folder (issue 1084: a phone's folder had no way to sort)
             let mp = cx.global::<crate::settings::Settings>().menu.clone();
             menu.items.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style, cx)));
-            menu.items.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx))));
+            let mut sort_menu = sort_items(&me, self.sort, self.sort_offers(cx), self.property_sort_items(&me, cx));
+            if self.can_pin_folder_layout(cx) {
+                sort_menu.push(Item::Separator);
+                sort_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
+            menu.items.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_menu));
             let mut group_menu = group_items(&me, self.group, self.items_have_paths());
             group_menu.extend(self.property_group_items(&me, cx));
+            if self.can_pin_folder_layout(cx) {
+                group_menu.push(Item::Separator);
+                group_menu.push(
+                    Item::action(t!("Bu klasörün düzenini koru"), icon(L::Pin), act(&me, |v, _, cx| v.toggle_pin_folder_layout(cx)))
+                        .checked(self.is_folder_layout_pinned(cx)),
+                );
+            }
             menu.items.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
             if mp.refresh {
                 menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));
@@ -3328,6 +3494,7 @@ pub(crate) fn pair_fits(left: &str, right: &str) -> bool {
     width(left) <= 11 && width(right) <= 11
 }
 
+#[cfg(test)]
 pub fn more_is_empty(st: &crate::settings::Settings) -> bool {
     MORE_KEYS.iter().all(|k| more_left_out(st, k))
 }
@@ -3504,6 +3671,20 @@ mod first_wait_tests {
         assert!(matches!(waiting.try_recv(), Ok(None)));
         drop(tx);
         assert!(waiting.try_recv().is_err());
+    }
+
+    /// Issue 5948: the row is held back only until a kind of item is known to have something for it.
+    #[test]
+    fn the_row_shows_at_once_where_its_kind_had_items() {
+        use super::{hold_more, more_kind, remember_more};
+        let kind = more_kind(false, &["C:\\a\\b.Issue5948".into()]);
+        assert_eq!(kind, "issue5948");
+        assert!(hold_more(false, &kind), "nothing known yet");
+        remember_more(kind.clone(), true);
+        assert!(!hold_more(false, &kind));
+        assert!(hold_more(true, &kind), "the items are listed in the menu itself: no row");
+        remember_more(kind.clone(), false);
+        assert!(hold_more(false, &kind), "nothing the last time");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use futures::channel::oneshot;
 use rf_ui::IconName as L;
 use gpui::*;
-use rf_core::desktop::grid::IconSize;
+use rf_core::desktop::grid::{IconSize, Room};
 use rf_core::desktop::items::{ItemId, Origin};
 use rf_core::desktop::store::SortName;
 use rf_win::ctxmenu::{ExtraItem, MenuOutcome, ShellItem, ShellTarget};
@@ -91,6 +91,7 @@ fn item_of(me: &Me, cmd: ItemCmd, paths: &[PathBuf], cx: &App) -> Item {
                 None => Item::sub(t!("Sıkıştır"), icon(L::Archive), sub_items),
             }
         }
+        ItemCmd::Extract => crate::ctx_menu::extract_item(paths, cx),
         ItemCmd::Properties => Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)),
     }
 }
@@ -190,7 +191,8 @@ impl DesktopView {
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("url"))
             });
-        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, dock_pin };
+        let archives = ids.iter().all(|i| self.item(i).is_some_and(|it| rf_archive::is_supported(std::path::Path::new(&it.name))));
+        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, dock_pin };
         let items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
@@ -206,7 +208,7 @@ impl DesktopView {
             Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), q.rename, act(&me, |v, w, cx| v.begin_rename(w, cx))),
             Quick::new(L::Trash, t!("Sil  (Del)"), q.delete, act(&me, |v, w, cx| v.delete_selection(false, w, cx))),
         ];
-        let view = fluent_menu::show_on_glass(Menu { quick, items }, window.mouse_position(), window, cx);
+        let view = fluent_menu::show_on_desktop(Menu { quick, items }, window.mouse_position(), window, cx);
 
         // the shell's own commands for the selection: one origin only (they must share a parent folder)
         match self.item_shell_target(&ids, user_only, single) {
@@ -264,9 +266,9 @@ impl DesktopView {
                 return;
             }
         }
-        let (size, sort, align, auto) = {
+        let (size, room, sort, align, auto) = {
             let st = self.store.get();
-            (st.icon_size_step(), st.sort, st.align_to_grid, st.auto_arrange)
+            (st.icon_size_step(), st.room, st.sort, st.align_to_grid, st.auto_arrange)
         };
         let (undo, redo) = crate::undo::next_labels();
         let ctx = BgCtx {
@@ -287,12 +289,14 @@ impl DesktopView {
         let dot = |on: bool| if on { MenuIcon::Dot(p.text) } else { MenuIcon::None };
         let shown = !super::choices::menu_hidden();
 
+        let room_items: Vec<Item> = Room::ALL.iter().map(|&r| Item::action(room_label(r), dot(room == r), act(&me, move |v, _, cx| v.set_room(r, cx)))).collect();
         let view_items: Vec<Item> = view_menu(&ctx)
             .into_iter()
             .map(|row| match row {
                 Row::Sep | Row::More => Item::Separator,
                 Row::Cmd(cmd, enabled) => match cmd {
                     ViewCmd::Size(s) => Item::action(size_label(s), dot(size == s), act(&me, move |v, _, cx| v.set_icon_size(s, cx))).hint(size_hint(s)),
+                    ViewCmd::Spacing => Item::sub(t!("Simge aralığı"), MenuIcon::None, room_items.clone()),
                     ViewCmd::AutoArrange => Item::action(t!("Simgeleri otomatik düzenle"), MenuIcon::None, act(&me, move |v, _, cx| v.set_auto_arrange_mode(!auto, cx))).checked(auto),
                     ViewCmd::AlignToGrid => Item::action(t!("Simgeleri kılavuz çizgisine hizala"), MenuIcon::None, act(&me, move |v, _, cx| v.set_align(!align, cx))).checked(align),
                     ViewCmd::ShowIcons => Item::action(t!("Masaüstü öğelerini göster"), MenuIcon::None, act(&me, move |v, _, cx| v.set_show_icons(!shown, cx))).checked(shown && enabled),
@@ -350,7 +354,7 @@ impl DesktopView {
             })
             .collect();
         // Windows 11's desktop menu has no paste button above it: the menu is only its rows
-        let view = fluent_menu::show_on_glass(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+        let view = fluent_menu::show_on_desktop(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
         let own = more_prefix(&ctx);
         match self.backend.as_ref().and_then(|b| b.target_dir()).filter(|_| !read_only) {
             Some(dir) => self.load_shell(view.downgrade(), ShellTarget::Background(dir), true, own, cx),
@@ -404,6 +408,16 @@ fn size_label(s: IconSize) -> &'static str {
         IconSize::Large => t!("Büyük simgeler"),
         IconSize::Medium => t!("Orta boyutlu simgeler"),
         IconSize::Small => t!("Küçük simgeler"),
+    }
+}
+
+/// The wording of the room between the icons.
+fn room_label(r: Room) -> &'static str {
+    match r {
+        Room::Narrow => t!("Dar"),
+        Room::Normal => t!("Normal"),
+        Room::Wide => t!("Geniş"),
+        Room::ExtraWide => t!("Çok geniş"),
     }
 }
 

@@ -24,12 +24,15 @@ impl SettingsExt for Settings {
     }
 
     fn apply_side_effects(&self) {
+        rf_core::history::HOME_AS_THIS_PC.store(self.home_as_this_pc, Ordering::Relaxed);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
         rf_win::dock::fullscreen::set_ignored_apps(&self.dock_fullscreen_ignored_apps);
-        sync_name_index(self.name_index, &self.index_excluded, self.index_hard_drives, &self.index_drives, &self.index_clouds);
+        sync_name_index(self.name_index, &self.index_excluded, &self.index_let_in, self.index_hard_drives, &self.index_drives, &self.index_clouds);
+        crate::folder_history::set_excluded(&self.history_excluded);
         crate::i18n::set(self.language);
+        crate::i18n::set_layout(self.layout_direction, self.language);
         crate::aliases::set(self.folder_aliases.clone());
         crate::quick_search::set_file_search_options(self.show_hidden, self.quick_search_file_limit());
         rf_win::openrules::set(self.open_rules.clone());
@@ -79,6 +82,7 @@ impl SettingsExt for Settings {
         FOLDER_ANIM.store(self.folder_animations.to_u8(), Ordering::Relaxed);
         SCROLLBAR_ALWAYS.store(self.scrollbar_always, Ordering::Relaxed);
         DOCK_HYPERTASK.store(self.dock_hypertask, Ordering::Relaxed);
+        TASK_MANAGER_PROGRAM.write().clone_from(&self.dock_task_manager_program);
         // HyperGlass: the engine redraws every glass window once when the look changes, and does nothing for the same look again
         HG_SURFACE.store(self.hg_surface.min(100), Ordering::Relaxed);
         rf_win::glass::set_look(self.hyperglass_look());
@@ -90,10 +94,12 @@ impl SettingsExt for Settings {
         gpui_platform_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
         SHORTCUT_ARROWS_HIDDEN.store(self.hide_shortcut_arrows, Ordering::Relaxed);
+        SHORT_SHORTCUT_NAMES.store(self.short_shortcut_names, Ordering::Relaxed);
         COMPACT_WINDOW.store(self.compact_window, Ordering::Relaxed);
         COMPACT_ITEMS.store(self.compact_items, Ordering::Relaxed);
         TILE_NAME_LINES.store(self.tile_name_lines.clamp(2, 4), Ordering::Relaxed);
         TILE_SIZE_LINE.store(self.tile_size_line, Ordering::Relaxed);
+        rf_core::sort::set_folders_first_by_name_only(self.folders_first_by_name_only);
         crate::archive_view::set_remember_passwords(self.archive_remember_passwords);
         crate::places::RECENT_ARRIVALS.store(self.recent_arrivals, Ordering::Relaxed);
         rf_win::dnd::set_plain_drag(match self.plain_drag {
@@ -308,10 +314,25 @@ pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
         || old.windows_file_explorer_theme != new.windows_file_explorer_theme || old.explorer_metrics != new.explorer_metrics
 }
 
+/// How many times the settings were changed through [`update`] or [`update_live`] in this process: what Settings compares before it
+/// serialises all of them again at a draw to see what changed (the Overview's "Recently changed", design 4.6), so that a draw with
+/// no change does no work. (The suggestions' card writes only bookkeeping, which nothing there records.)
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The patterns of "Hide files by name", folded for `rf_core::entry::Filter::hide_names`: none while it is off (issue 3794).
+pub fn hide_names(s: &Settings) -> Vec<String> {
+    if s.hide_names { rf_core::entry::name_patterns(&s.hide_name_list) } else { Vec::new() }
+}
+
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let old = cx.global::<Settings>().clone();
     cx.update_global::<Settings, _>(|s, _| f(s));
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     if old.hyperdrive_enabled && !cx.global::<Settings>().hyperdrive_enabled
         && crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Disable, cx) {
@@ -322,9 +343,9 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let directlook_reload = window_changed
         || s.run_in_background != old.run_in_background
         || s.hide_tray_icon != old.hide_tray_icon;
-    // the dialog DLL reads its per-app list from a file of its own (issue 371)
-    if s.dialog_windows_apps != old.dialog_windows_apps {
-        crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone());
+    // the dialog DLL reads its per-app list from a file of its own (issue 371; the built-in switch-offs of issue 3325 ride along)
+    if s.dialog_windows_apps != old.dialog_windows_apps || s.dialog_windows_off != old.dialog_windows_off {
+        crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone(), s.dialog_windows_off.clone());
     }
     if s.state_api != old.state_api {
         crate::state_api::apply(s.state_api, cx);
@@ -370,6 +391,7 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let old = cx.global::<Settings>().clone();
     cx.update_global::<Settings, _>(|s, _| f(s));
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.global::<Settings>().apply_side_effects();
     let look_changed = old.theme != cx.global::<Settings>().theme;
     if look_changed {
@@ -406,6 +428,28 @@ pub fn starts_rename_after_create(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duration_column_defaults_off_and_roundtrips_in_settings() {
+        let def = Settings::default();
+        assert!(!def.columns.duration, "the Duration column is opt-in");
+        assert_eq!(def.columns.duration_width, 90);
+        // a file written before the column existed reads as hidden at the stock width
+        let older = Settings::parse_lenient("[columns]\nmodified = true\n").unwrap();
+        assert!(!older.columns.duration && older.columns.duration_width == 90);
+        // shown and resized: both survive the settings file
+        let mut s = Settings::default();
+        s.columns.duration = true;
+        s.columns.duration_width = 124;
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert!(back.columns.duration);
+        assert_eq!(back.columns.duration_width, 124);
+        // reset all puts the column away again
+        let mut reset = s;
+        crate::settings_reset::reset_all_fields(&mut reset);
+        assert!(!reset.columns.duration && reset.columns.duration_width == 90);
+    }
+
     #[test]
     fn theme_updates_include_fonts_and_accents_but_skip_unrelated_switches() {
         let old = Settings::default();
@@ -543,14 +587,30 @@ mod tests {
         assert_eq!(back.quicklook_path, s.quicklook_path);
     }
 
-    /// The clipboard panel (Win+V) is a new setting: off unless asked for, and it survives a save and a load either way.
+    /// The emoji panel (Win+.) and its stay-open switch (issue 5761) are off unless asked for, and survive a save and load either way.
     #[test]
     fn emoji_panel_is_independent_and_off_for_old_settings() {
         assert!(!Settings::default().emoji_panel);
-        assert!(!Settings::parse_lenient("").unwrap().emoji_panel);
-        let s = Settings { emoji_panel: true, ..Default::default() };
+        assert!(!Settings::default().emoji_panel_stay_open);
+        let old = Settings::parse_lenient("").unwrap();
+        assert!(!old.emoji_panel && !old.emoji_panel_stay_open);
+        let bad = Settings::parse_lenient("emoji_panel_stay_open = \"yes\"\n").unwrap();
+        assert!(!bad.emoji_panel_stay_open);
+        let s = Settings { emoji_panel: true, emoji_panel_stay_open: true, ..Default::default() };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
-        assert!(back.emoji_panel && !back.shell_clip_panel);
+        assert!(back.emoji_panel && back.emoji_panel_stay_open && !back.shell_clip_panel);
+    }
+
+    /// Issue 4296 (design 6.11): the two keys left to other programs are new settings, off by default, and a file from before reads them off.
+    #[test]
+    fn the_keys_left_to_other_programs_are_off_by_default() {
+        let d = Settings::default();
+        assert!(!d.dock_leave_win_shift_s && !d.dock_leave_win_v);
+        let old = Settings::parse_lenient("dock_enabled = true\n").unwrap();
+        assert!(!old.dock_leave_win_shift_s && !old.dock_leave_win_v);
+        let s = Settings { dock_leave_win_shift_s: true, dock_leave_win_v: true, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.dock_leave_win_shift_s && back.dock_leave_win_v);
     }
 
     #[test]
@@ -590,6 +650,9 @@ mod tests {
     #[test]
     fn the_dock_stays_on_the_graphics_card_unless_the_user_chose_the_software_renderer() {
         use super::{RendererPref as P, renderer_mode};
+        // Linux provides the Windows API through a local module (#5071).
+        #[cfg(target_os = "linux")]
+        use crate::gpui_platform_windows;
         use gpui_platform_windows::hybrid::RendererMode as M;
         assert_eq!(renderer_mode(P::Auto, false), M::Auto, "the file manager keeps the automatic switch");
         assert_eq!(renderer_mode(P::Auto, true), M::Gpu, "the dock never builds a software device on its own");
@@ -695,6 +758,14 @@ mod tests {
     }
 
     #[test]
+    fn a_built_in_switch_off_list_starts_empty_and_is_kept_as_written() {
+        // issue 3325: every built-in starts on Windows' dialog; the list holds only what the user switched off
+        assert!(super::Settings::default().dialog_windows_off.is_empty());
+        let mut s = super::Settings::parse_lenient("dialog_windows_off = [\"firefox.exe\"]\n").unwrap();
+        s.migrate();
+        assert_eq!(s.dialog_windows_off, vec!["firefox.exe".to_string()]);
+    }
+    #[test]
     fn details_moves_to_adaptive_once() {
         // a file from before the move: details becomes adaptive
         let mut s = super::Settings::parse_lenient("default_view = \"details\"\n").unwrap();
@@ -735,6 +806,21 @@ mod tests {
         assert!(only_bin.dock_hide_recycle_bin && !only_bin.dock_hide_downloads);
         let only_dl = Settings::parse_migrated("dock_hide_downloads = true\n").unwrap();
         assert!(!only_dl.dock_hide_recycle_bin && only_dl.dock_hide_downloads);
+    }
+
+    /// Issue 4976: the devices got a switch of their own; an update shows them to nobody who had hidden them with the drives.
+    #[test]
+    fn devices_hidden_with_the_drives_stay_hidden_once() {
+        let mut s = Settings::parse_migrated("sidebar_hidden = [\"drives\", \"cloud\"]\n").unwrap();
+        assert_eq!(s.sidebar_hidden, ["drives", "cloud", "devices"]);
+        // shown again in Settings: they stay shown after a restart, with the drives still hidden
+        s.sidebar_hidden.retain(|h| h != "devices");
+        let back = Settings::parse_migrated(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.sidebar_hidden, ["drives", "cloud"]);
+        // nothing is hidden where the drives were not, or twice
+        assert!(Settings::parse_migrated("").unwrap().sidebar_hidden.is_empty());
+        assert_eq!(Settings::parse_migrated("sidebar_hidden = [\"network\"]\n").unwrap().sidebar_hidden, ["network"]);
+        assert_eq!(Settings::parse_migrated("sidebar_hidden = [\"devices\", \"drives\"]\n").unwrap().sidebar_hidden, ["devices", "drives"]);
     }
 
     #[test]
@@ -1242,8 +1328,8 @@ theme = \"dark\"
 
 /// Starts or stops the name index when the setting changes. The first start waits a few seconds
 /// so it never competes with opening the window.
-fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[String], clouds: &[String]) {
-    use std::sync::atomic::{AtomicU8, Ordering};
+fn sync_name_index(on: bool, excluded: &[String], let_in: &[String], hard_drives: bool, drives: &[String], clouds: &[String]) {
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
     // DirectLook reads these settings too: the index is rustyfiles' (a second indexer would walk
     // every drive again and write the same index files)
     if crate::background::side_process() {
@@ -1255,6 +1341,7 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
     static HARD_DRIVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static DRIVES: parking_lot::Mutex<Option<Vec<String>>> = parking_lot::Mutex::new(None);
     static CLOUDS: parking_lot::Mutex<Option<Vec<String>>> = parking_lot::Mutex::new(None);
+    static LET_IN: parking_lot::Mutex<Option<Vec<String>>> = parking_lot::Mutex::new(None);
     let list_changed = {
         let mut e = EXCLUDED.lock();
         let excluded_changed = e.as_deref() != Some(excluded);
@@ -1288,6 +1375,12 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
             // a letter taken in or out is another set of roots, started anew like a changed list
             changed = true;
         }
+        let mut l = LET_IN.lock();
+        if l.as_deref() != Some(let_in) {
+            rf_win::nameindex::set_let_in(let_in);
+            *l = Some(let_in.to_vec());
+            changed = true;
+        }
         changed
     };
     let want = if on { 2 } else { 1 };
@@ -1296,15 +1389,31 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
     if was == want && !(on && list_changed && was != 0) {
         return;
     }
+    // One change at a time, and only the newest: two switches in a row started two sets of indexes beside each other, and nothing
+    // ever stopped the first.
+    static NEWEST: AtomicU64 = AtomicU64::new(0);
+    static TURN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let mine = NEWEST.fetch_add(1, Ordering::Relaxed) + 1;
     if !on {
-        std::thread::spawn(rf_win::indexer::stop);
+        std::thread::spawn(move || {
+            let _turn = TURN.lock();
+            if NEWEST.load(Ordering::Relaxed) == mine {
+                rf_win::indexer::stop();
+            }
+        });
         return;
     }
     let delay = if was == 0 { 5 } else { 0 };
+    // what the user chose to leave out or in: the saved indexes made with other choices are made again (issue 1230)
+    let choices: Vec<String> = excluded.iter().chain(clouds).chain(let_in).cloned().collect();
     let drives = drives.to_vec();
     let clouds = clouds.to_vec();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(delay));
+        let _turn = TURN.lock();
+        if NEWEST.load(Ordering::Relaxed) != mine {
+            return;
+        }
         // extra instances (tests, the speed test's) leave it to the main one
         // (RUSTYFILES_INDEX=1 indexes there too, for testing)
         let extra = (std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || std::env::var_os("RUSTYFILES_INSTANCE").is_some()) && std::env::var_os("RUSTYFILES_INDEX").is_none();
@@ -1316,6 +1425,7 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
             Some(cfg) => cfg.join("index"),
             None => std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join("rustyfiles").join("index"),
         };
+        rf_win::indexer::forget_made_otherwise(&dir, &choices);
         // RUSTYFILES_INDEX_ROOTS="E:\;F:\" picks the roots (testing)
         let roots = match std::env::var("RUSTYFILES_INDEX_ROOTS") {
             Ok(v) => v.split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect(),
@@ -1388,10 +1498,22 @@ mod dock_tests {
     fn hyperisland_is_off_unless_turned_on() {
         assert!(!Settings::default().dock_hyperisland);
         assert!(!Settings::default().dock_hyperisland_lock_keys);
-        let on = Settings { dock_hyperisland: true, ..Default::default() };
+        assert!(!Settings::default().dock_hyperisland_hide_music_fullscreen);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_hyperisland_hide_music_fullscreen, "a file from before it: off");
+        let on = Settings { dock_hyperisland: true, dock_hyperisland_hide_music_fullscreen: true, ..Default::default() };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap();
         assert!(back.dock_hyperisland, "on survives a save and a load");
+        assert!(back.dock_hyperisland_hide_music_fullscreen, "hide music in full screen survives a save and a load");
         assert!(!Settings::parse_lenient("dock_hyperisland = 3\n").unwrap().dock_hyperisland, "a wrong value falls back to off");
+        assert!(!Settings::parse_lenient("dock_hyperisland_hide_music_fullscreen = 3\n").unwrap().dock_hyperisland_hide_music_fullscreen, "a wrong value falls back to off");
+    }
+
+    #[test]
+    fn dock_calendar_weeks_are_opt_in_and_survive_a_save() {
+        assert!(!Settings::default().dock_calendar_weeks);
+        assert!(!Settings::parse_lenient("dock_own_calendar = true\n").unwrap().dock_calendar_weeks);
+        let on = Settings { dock_calendar_weeks: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap().dock_calendar_weeks);
     }
 
     #[test]
@@ -1564,7 +1686,7 @@ dock_own_notifications = 3
         assert!(Settings::default().accent_color.is_empty());
         assert_eq!(Settings::parse_lenient("accent_color = '#F7630C'\n").unwrap().accent_color, "#F7630C");
         assert_eq!(rf_win::accent::parse_hex(&Settings::parse_lenient("accent_color = 'turuncu'\n").unwrap().accent_color), None);
-        let rule = rf_core::openrules::OpenRule { exts: vec!["dll".into(), "sys".into()], programs: vec![r"C:\Araçlar\dnSpy.exe".into()], double_click: false };
+        let rule = rf_core::openrules::OpenRule { exts: vec!["dll".into(), "sys".into()], programs: vec![r"C:\Araçlar\dnSpy.exe".into()], double_click: false, only_these: true };
         let text = toml::to_string_pretty(&Settings { open_rules: vec![rule.clone()], ..Default::default() }).unwrap();
         assert!(text.contains("[[open_rules]]"), "{text}");
         assert_eq!(Settings::parse_lenient(&text).unwrap().open_rules, vec![rule]);
@@ -1578,6 +1700,10 @@ dock_own_notifications = 3
         assert!(!Settings::default().dock_scroll_volume_overall);
         assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_scroll_volume_overall);
         assert!(Settings::parse_lenient("dock_scroll_volume_overall = true\n").unwrap().dock_scroll_volume_overall);
+        // the wheel's step: each volume's own (0) for a new install and for a file from before, and the one written when there is one
+        assert_eq!(Settings::default().dock_scroll_volume_step, 0);
+        assert_eq!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_scroll_volume_step, 0);
+        assert_eq!(Settings::parse_lenient("dock_scroll_volume_step = 1\n").unwrap().dock_scroll_volume_step, 1);
         assert_eq!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_magnify, DockMagnify::Full, "a file from before has none: the default");
         // "highlight": the icons keep their size (no magnification) and the one under the pointer gets a plate, as on Windows' taskbar
         for (m, s, name) in [(DockMagnify::Off, Strength::Off, "off"), (DockMagnify::Highlight, Strength::Off, "highlight"), (DockMagnify::Subtle, Strength::Subtle, "subtle"), (DockMagnify::Full, Strength::Full, "full")] {
@@ -1682,7 +1808,6 @@ dock_own_notifications = 3
         assert!(!parsed.ctrl_9_last_tab);
     }
 
-    /// Total Commander's keys change what F5 and F6 do: off until the user turns them on, and kept once on.
     #[test]
     fn reuse_window_on_launch_default_off_and_round_trips() {
         assert!(!Settings::default().reuse_window_on_launch);
@@ -1691,6 +1816,9 @@ dock_own_notifications = 3
         let custom = Settings { reuse_window_on_launch: true, ..Default::default() };
         assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().reuse_window_on_launch);
     }
+
+    /// The confirmations are off until the user turns them on, and kept once on.
+    #[test]
     fn tc_confirm_ops_default_off_and_round_trips() {
         assert!(!Settings::default().tc_confirm_ops);
         let older = Settings::parse_lenient("theme = \"dark\"\n").unwrap();
@@ -1756,6 +1884,15 @@ dock_own_notifications = 3
         let custom = Settings { hide_shortcut_extensions: true, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
         assert!(Settings::parse_lenient(&text).unwrap().hide_shortcut_extensions);
+    }
+
+    #[test]
+    fn middle_click_up_defaults_off_and_round_trips() {
+        assert!(!Settings::default().middle_click_up);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().middle_click_up);
+        let custom = Settings { middle_click_up: true, ..Default::default() };
+        let text = toml::to_string_pretty(&custom).unwrap();
+        assert!(Settings::parse_lenient(&text).unwrap().middle_click_up);
     }
 }
 

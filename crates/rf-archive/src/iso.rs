@@ -55,6 +55,7 @@ fn open_udf(path: &Path) -> Result<UdfFs<Device>> {
 /// files are left out.
 fn walk<F: FileSystem>(fs: &mut F) -> Result<Vec<Node>> {
     let mut out = Vec::new();
+    let mut read = 0usize;
     let mut stack: Vec<(NodeId, String, usize)> = vec![(fs.root(), String::new(), 0)];
     while let Some((dir, prefix, depth)) = stack.pop() {
         if depth >= MAX_DEPTH {
@@ -64,6 +65,11 @@ fn walk<F: FileSystem>(fs: &mut F) -> Result<Vec<Node>> {
         let mut cursor = DirCursor::START;
         while let Some(e) = fs.readdir(dir, cursor).map_err(|e| anyhow!(crate::tr::tr("ISO klasörü okunamadı: {error}").replace("{error}", &e.to_string())))? {
             cursor = e.next_cursor();
+            // (every record read counts, also the ones left out below: a folder of nothing but those had no end)
+            read += 1;
+            if read > 4 * MAX_ENTRIES {
+                bail!(crate::tr::tr("ISO çok fazla girdi içeriyor"));
+            }
             let name = String::from_utf8_lossy(e.name().as_bytes()).into_owned();
             if name == "." || name == ".." || name.is_empty() {
                 continue;
@@ -163,14 +169,14 @@ fn extract_fs<F: FileSystem>(
     for n in &nodes {
         let Some(rel) = sanitize(&n.path)? else { continue };
         if n.is_dir {
-            ex.dir(&rel, &n.path)?;
+            ex.dir(&rel, &n.path, None)?;
             continue;
         }
         if !only.wants(&rel) {
             continue;
         }
         fs.open(n.id, OpenMode::Read).map_err(|e| anyhow!(crate::tr::tr("ISO dosyası açılamadı: {error}").replace("{error}", &e.to_string())))?;
-        let res = ex.file(&rel, &n.path, &mut NodeReader { fs: &mut *fs, node: n.id, off: 0, size: n.size }, n.mtime);
+        let res = ex.file(&rel, &n.path, &mut NodeReader { fs: &mut *fs, node: n.id, off: 0, size: n.size }, n.mtime, None);
         let _ = fs.close(n.id);
         res?;
     }

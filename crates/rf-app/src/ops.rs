@@ -158,6 +158,7 @@ const MENU_COPY_NAME: u32 = 26;
 const MENU_COPY_STEM: u32 = 27;
 const MENU_REMOVE_TAG: u32 = 28;
 const MENU_REFRESH: u32 = 29;
+const MENU_CLEAR_TAGS: u32 = 30;
 /// The rows of the classic menu's second menu for Ferry: a device nearby each, then the settings.
 const MENU_FERRY_BASE: u32 = 10_000;
 
@@ -173,7 +174,7 @@ pub(crate) fn classic_extra_shown(id: u32, background: bool, mp: &crate::setting
         MENU_COPY_NAME | MENU_COPY_STEM => mp.copy_name && (background || mp.copy_path),
         MENU_TERMINAL | MENU_TERMINAL_ADMIN => mp.terminal,
         MENU_EXTRACT_HERE | MENU_EXTRACT_SMART | MENU_EXTRACT_TO | MENU_EXTRACT_PICK | MENU_ZIP | MENU_7Z => mp.compress,
-        MENU_TAGS | MENU_REMOVE_TAG => mp.tags,
+        MENU_TAGS | MENU_REMOVE_TAG | MENU_CLEAR_TAGS => mp.tags,
         MENU_SHELF => mp.shelf,
         MENU_REFRESH => mp.refresh,
         _ => true,
@@ -199,6 +200,8 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
     let mut force = false;
     loop {
         let held = paths.clone();
+        #[cfg(windows)]
+        let asked = std::time::SystemTime::now();
         // (waited for a few seconds at most: the window must come even when Windows does not name the programs)
         let holdings = cx.background_spawn(async move { lockers::holdings_within(&held, std::time::Duration::from_secs(4)) }).await;
         // every program named for a file or for the folder as a whole can be asked to close
@@ -227,6 +230,9 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
         if Some(ix) != close_ix {
             return false;
         }
+        // (the question may have stood open for long: a program that ended meanwhile left its number to another one)
+        #[cfg(windows)]
+        let closable: Vec<u32> = closable.into_iter().filter(|&p| !lockers::began_after(p, asked)).collect();
         if force {
             log::info!("in use: force closing {closable:?} for {paths:?}");
             cx.background_spawn(async move {
@@ -464,7 +470,8 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
             _ => (name.clone(), String::new()),
         };
         let mut n = 2;
-        while dest.exists() {
+        // (a link that leads nowhere has its name all the same, and a rename would replace it)
+        while std::fs::symlink_metadata(&dest).is_ok() {
             dest = dir.join(format!("{stem} ({n}){ext}"));
             n += 1;
         }
@@ -493,7 +500,7 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
     }
     let mut failed = 0usize;
     for (old, new) in rec.moves.iter().rev() {
-        if old.exists() || !new.exists() {
+        if std::fs::symlink_metadata(old).is_ok() || std::fs::symlink_metadata(new).is_err() {
             failed += 1;
             continue;
         }
@@ -1179,16 +1186,24 @@ impl FolderView {
             return;
         }
         let paths = match (self.location(), self.analysis()) {
-            (rf_core::Location::DiskUsage(_), Some(dv)) => dv.read(cx).selected_path().into_iter().collect(),
+            (rf_core::Location::DiskUsage(_), Some(dv)) => dv.read(cx).selected_paths(),
             _ => self.selection_paths(),
         };
         self.delete_paths(paths, permanent, window, cx);
     }
 
+    /// Whether [`delete_paths`] asks before deleting these files from a disk folder (DirectLook's Delete brings the list's window
+    /// forward only then).
+    pub(crate) fn delete_will_ask(&self, paths: &[PathBuf], permanent: bool, cx: &App) -> bool {
+        let s = cx.global::<crate::settings::Settings>();
+        let device = paths.iter().any(|p| rf_win::fileops::device_named(p));
+        let permanent = permanent || device || paths.first().is_some_and(|p| rf_win::localized::is_network(p)) || !s.delete_to_bin;
+        delete_asks(self.tc_on && s.tc_confirm_ops, device, permanent, s.confirm_delete, rf_win::recycle_settings::windows_asks_before_recycling)
+    }
+
     /// Deletes `paths` the way the selection is deleted (the same question first, the same Status Center work). The sidebar's
     /// folder menu uses it for the folder it was opened on (issue 53).
     pub fn delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::settings::DeletePref;
         if paths.is_empty() {
             return;
         }
@@ -1229,13 +1244,7 @@ impl FolderView {
         // deleted at all. It is deleted for good, and always asked, saying why: the user pressed Delete, not Shift+Delete.
         let device = paths.iter().any(|p| rf_win::fileops::device_named(p));
         let permanent = permanent || device || rf_win::localized::is_network(&paths[0]) || !cx.global::<crate::settings::Settings>().delete_to_bin;
-        let ask = device || match cx.global::<crate::settings::Settings>().confirm_delete {
-            DeletePref::Always => true,
-            // Explorer's way: a permanent delete is asked, and one to the Recycle Bin too when the bin's "Display delete confirmation
-            // dialog" is on (issue 4356: ticked in the bin's settings, and rustyfiles deleted without a question)
-            DeletePref::PermanentOnly => permanent || rf_win::recycle_settings::windows_asks_before_recycling(),
-            DeletePref::Never => false,
-        };
+        let ask = delete_asks(false, device, permanent, cx.global::<crate::settings::Settings>().confirm_delete, rf_win::recycle_settings::windows_asks_before_recycling);
         // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
         if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
             let listed = paths.clone();
@@ -1460,9 +1469,9 @@ impl FolderView {
 
 /// A new folder or text file could not be made: logged, and told in the active window with Windows' reason (issue 1858: "New Folder
 /// is not working", nothing happened at all).
-fn tell_new_item_failed(e: impl std::fmt::Display, cx: &mut AsyncApp) {
-    let text = format!("{}: {e}", t!("Yeni öğe oluşturulamadı"));
-    log::warn!("new item: {e}");
+fn tell_new_item_failed(e: anyhow::Error, cx: &mut AsyncApp) {
+    let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(&e));
+    log::warn!("new item: {e:#}");
     let _ = cx.update(|cx| {
         if let Some(w) = cx.active_window() {
             let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Yeni"), text, window, cx));
@@ -1806,13 +1815,15 @@ impl FolderView {
                 && items[0].is_file()
                 && crate::addons::installed(crate::hyperdownload::ID).is_some()
             {
-                v.push(item(MENU_HYPERDOWNLOAD, t!("HyperDownload ile indir")));
+                v.push(item(MENU_HYPERDOWNLOAD, t!("hyperdownload ile indir")));
             }
             v.push(item(MENU_ZIP, t!("ZIP olarak sıkıştır")));
             v.push(item(MENU_7Z, t!("7z olarak sıkıştır")));
             v.push(item(MENU_TAGS, t!("Etiketle…")));
             if tag_view_id.is_some() {
                 v.push(item(MENU_REMOVE_TAG, t!("Etiketi kaldır")));
+            } else if cx.global::<crate::tags::Tags>().0.any_tagged(&items) {
+                v.push(item(MENU_CLEAR_TAGS, t!("Tüm etiketleri kaldır")));
             }
             v.push(item(MENU_SHELF, t!("Rafa ekle\tCtrl+Shift+S")));
             // as in our own menu, where it is a submenu (issue 1074: "Send with Ferry" was missing with "Always the classic
@@ -1973,6 +1984,10 @@ impl FolderView {
                             t.toggle(&on, id);
                         });
                     }
+                }
+                MenuOutcome::Custom(MENU_CLEAR_TAGS) => {
+                    crate::tags::update(cx, |t| t.clear(&tag_items));
+                    cx.notify();
                 }
                 MenuOutcome::Custom(MENU_FERRY) => v.ferry_menu(tag_items.clone(), cx),
                 MenuOutcome::Custom(MENU_SHELF) => cx.emit(crate::folder_view::FolderEvent::AddToShelf(tag_items.clone())),
@@ -2243,8 +2258,10 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
     #[cfg(not(windows))]
     let ui_thread = 0u32;
     rf_win::dnd::drag_asked();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (members, stop) = (items.clone(), cancel.clone());
     let handle = std::thread::spawn(move || {
-        let copies = crate::archive_view::extract_items(&items, &|| false, &mut |_| {});
+        let copies = crate::archive_view::extract_items(&items, &|| stop.load(std::sync::atomic::Ordering::Relaxed), &mut |_| {});
         // (so a drop of the copies back into the folder they came from is known: see `workspace::drop_files_then`)
         if let Ok(c) = &copies {
             crate::archive_view::note_dragged(&items, c);
@@ -2252,7 +2269,7 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
         copies
     });
     rf_win::sta::run_drag(move |owner| {
-        if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, handle) {
+        if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
             log::warn!("drag: {e:#}");
         }
     });
@@ -2462,8 +2479,64 @@ impl FolderView {
     }
 }
 
+/// Whether a delete asks first: Total Commander's question (`tc_confirm_ops` with its keys) always does, an item named like a device
+/// always does (it can only go for good), else Settings → "Confirm before deleting" for this kind of delete. `bin_asks`: the Recycle
+/// Bin's own "Display delete confirmation dialog" (asked only when it matters). Pure but for `bin_asks`.
+pub(crate) fn delete_asks(tc_question: bool, device: bool, permanent: bool, pref: crate::settings::DeletePref, bin_asks: impl FnOnce() -> bool) -> bool {
+    use crate::settings::DeletePref;
+    tc_question
+        || device
+        || match pref {
+            DeletePref::Always => true,
+            // Explorer's way: a permanent delete is asked, and one to the Recycle Bin too when the bin's "Display delete confirmation
+            // dialog" is on (issue 4356: ticked in the bin's settings, and rustyfiles deleted without a question)
+            DeletePref::PermanentOnly => permanent || bin_asks(),
+            DeletePref::Never => false,
+        }
+}
+
+#[cfg(test)]
+mod delete_ask_tests {
+    use super::delete_asks;
+    use crate::settings::DeletePref;
+
+    #[test]
+    fn a_delete_asks_per_the_settings_and_always_with_total_commanders_question() {
+        let no = || false;
+        assert!(delete_asks(true, false, false, DeletePref::Never, no), "Total Commander's question");
+        assert!(delete_asks(false, true, false, DeletePref::Never, no), "a device name goes for good: asked");
+        assert!(!delete_asks(false, false, false, DeletePref::PermanentOnly, no), "to the Recycle Bin, asked only for good");
+        assert!(delete_asks(false, false, false, DeletePref::PermanentOnly, || true), "... or when the bin's own question is on");
+        assert!(delete_asks(false, false, true, DeletePref::PermanentOnly, no));
+        assert!(delete_asks(false, false, false, DeletePref::Always, no));
+        assert!(!delete_asks(false, false, true, DeletePref::Never, || true));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A junction inside is moved up as the item it is; what it leads to stays where it is.
+    #[cfg(windows)]
+    #[test]
+    fn flattening_does_not_go_through_a_junction() {
+        let base = std::env::temp_dir().join(format!("rf-flatten-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, away) = (base.join("dir"), base.join("away"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::write(away.join("mine.txt"), b"x").unwrap();
+        std::fs::write(dir.join("sub").join("a.txt"), b"a").unwrap();
+        let link = dir.join("sub").join("link");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&away).output().is_ok_and(|o| o.status.success());
+        assert!(made, "mklink /J");
+        let mut rec = super::Flattened::default();
+        assert!(super::flatten(&dir, &rf_win::fileops::Tracker::new(Box::new(|_, _, _| {}), Default::default()), &mut rec).unwrap());
+        assert!(away.join("mine.txt").is_file(), "the file behind the junction stays");
+        assert!(dir.join("a.txt").is_file() && !dir.join("mine.txt").exists());
+        let _ = std::fs::remove_dir(dir.join("link"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use std::path::PathBuf;
 
     #[test]
@@ -2612,6 +2685,9 @@ mod tests {
     /// Issue 862: the keys whose cursor says "link" make shortcuts; Ctrl alone still copies and Shift alone moves.
     #[test]
     fn alt_or_ctrl_shift_at_the_drop_makes_shortcuts_when_the_source_allows_links() {
+        // Linux provides the Windows API through a local module (#5071).
+        #[cfg(target_os = "linux")]
+        use crate::gpui_platform_windows;
         use gpui_platform_windows::dnd_hint::{COPY, LINK, MOVE};
         let all = COPY | MOVE | LINK;
         assert!(super::drop_makes_links(false, false, true, all), "Alt");
@@ -2622,7 +2698,7 @@ mod tests {
         assert!(!super::drop_makes_links(false, false, true, COPY), "a copy-only source (an archive) is copied");
     }
     use super::{
-        MENU_7Z, MENU_BULK_RENAME, MENU_COPY_NAME, MENU_COPY_PATH, MENU_COPY_STEM, MENU_EXTRACT_HERE, MENU_EXTRACT_PICK, MENU_EXTRACT_SMART, MENU_EXTRACT_TO,
+        MENU_7Z, MENU_BULK_RENAME, MENU_CLEAR_TAGS, MENU_COPY_NAME, MENU_COPY_PATH, MENU_COPY_STEM, MENU_EXTRACT_HERE, MENU_EXTRACT_PICK, MENU_EXTRACT_SMART, MENU_EXTRACT_TO,
         MENU_NEW_FOLDER, MENU_NEW_TAB, MENU_NEW_TEXT, MENU_OPEN_LOCATION, MENU_OTHER_COPY, MENU_OTHER_MOVE, MENU_OTHER_OPEN, MENU_PASTE,
         MENU_PIN, MENU_REFRESH, MENU_SHELF, MENU_TAGS, MENU_TERMINAL, MENU_TERMINAL_ADMIN, MENU_ZIP, classic_extra_shown, classic_outcome_opens_rename,
     };
@@ -2710,6 +2786,9 @@ mod tests {
         // the background's Refresh row (issue 3696) goes with our menu's Refresh switch
         assert!(classic_extra_shown(MENU_REFRESH, true, &on));
         assert!(!classic_extra_shown(MENU_REFRESH, true, &MenuPrefs { refresh: false, ..MenuPrefs::default() }));
+        // "Remove all tags" (issue 4904) follows the Tags switch just like Tag…
+        assert!(classic_extra_shown(MENU_CLEAR_TAGS, false, &on));
+        assert!(!classic_extra_shown(MENU_CLEAR_TAGS, false, &MenuPrefs { tags: false, ..MenuPrefs::default() }));
         // switches the classic menu has no row for change nothing
         assert!(one(|m| m.open_in_new_window = false).is_empty());
         assert!(one(|m| m.create_shortcut = false).is_empty());
@@ -2792,12 +2871,27 @@ mod tests {
     }
 }
 
+/// The name of a new shortcut to `target` with Settings › Short names for new shortcuts (issue 3058): the file's without its extension,
+/// a folder's as it is ("v1.2" is no extension). `None` with the setting off, or for a drive, which has no name of its own. Asks the
+/// disk what the target is: worker thread only.
+pub(crate) fn short_shortcut_name(target: &std::path::Path) -> Option<String> {
+    if !crate::settings::SHORT_SHORTCUT_NAMES.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    short_name(target, target.is_dir())
+}
+
+fn short_name(target: &std::path::Path, is_dir: bool) -> Option<String> {
+    let name = if is_dir { target.file_name() } else { target.file_stem() };
+    name.map(|n| n.to_string_lossy().into_owned())
+}
+
 /// Makes a shortcut (.lnk) in `dir` to each of `paths`, never over an existing file ("x.lnk", "x (2).lnk", …), and records them for
 /// Ctrl+Z. Blocks (the shell, the disk): worker thread only.
 pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) {
     let mut made = Vec::new();
     for p in paths {
-        let stem = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Kısayol").into());
+        let stem = short_shortcut_name(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t!("Kısayol").into());
         let mut link = dir.join(format!("{stem}.lnk"));
         let mut n = 2;
         while link.exists() {
@@ -2821,6 +2915,21 @@ pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path
 /// the drag's cursor already says (`gpui_platform_windows::dnd_hint`), when the drag's source allows links (`allowed`, `dnd_hint` bits).
 pub(crate) fn drop_makes_links(ctrl: bool, shift: bool, alt: bool, allowed: u32) -> bool {
     (alt || (ctrl && shift)) && allowed & gpui_platform_windows::dnd_hint::LINK != 0
+}
+
+/// Ctrl, Shift and Alt as they are held at a drop, read from the keyboard itself (`GetAsyncKeyState`), as `workspace::drop_files_then`
+/// reads them. WHY: the window that takes a drop often does not have the keyboard (the desktop is never activated by a press, and a
+/// drag from another program keeps the keyboard there), and `window.modifiers()` reads that window thread's own key state
+/// (`GetKeyState`), which then can still say the keys are up: Alt held at a drop on the desktop moved or copied the files instead
+/// of making shortcuts (issue 862).
+pub(crate) fn drop_keys() -> (bool, bool, bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+        (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0, GetAsyncKeyState(VK_SHIFT.0 as i32) < 0, GetAsyncKeyState(VK_MENU.0 as i32) < 0)
+    }
+    #[cfg(not(windows))]
+    (false, false, false)
 }
 
 /// Copy or move for files dropped from another program (or another of our processes): [`rf_win::dnd::default_transfer`], but a
@@ -2849,16 +2958,11 @@ pub(crate) fn drop_on_handler(target: PathBuf, files: Vec<PathBuf>, window: &mut
 }
 
 pub(crate) fn drop_on_program(program: PathBuf, files: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
-    #[cfg(windows)]
-    let (ctrl, shift) = {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
-        (
-            unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 } || gpui_platform_windows::dnd_hint::allowed() & gpui_platform_windows::dnd_hint::MOVE == 0,
-            unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 },
-        )
-    };
-    #[cfg(not(windows))]
-    let (ctrl, shift) = (false, false);
+    // (the keys and the source's allowed effects are read now, at the drop: `dnd_hint::allowed` is cleared once the drop returns)
+    let (ctrl, shift, alt) = drop_keys();
+    // a shortcut to a folder takes the files as that folder does: Alt or Ctrl+Shift makes shortcuts there (issue 862)
+    let links = drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed());
+    let ctrl = ctrl || gpui_platform_windows::dnd_hint::allowed() & gpui_platform_windows::dnd_hint::MOVE == 0;
     let window = window.window_handle();
     let (tx, rx) = futures::channel::oneshot::channel();
     // COM work must not queue behind the shell STA's own modal drag.
@@ -2870,6 +2974,9 @@ pub(crate) fn drop_on_program(program: PathBuf, files: Vec<PathBuf>, window: &mu
     cx.spawn(async move |cx| {
         let Ok((files, result)) = rx.await else { return };
         match result {
+            Ok(Some(dest)) if links && !rf_win::ftp::is_ftp(&dest) => {
+                cx.background_spawn(async move { make_shortcuts(&files, &dest) }).await;
+            }
             Ok(Some(dest)) if !rf_win::dnd::is_invalid_drop(&files, &dest) => {
                 let kind = rf_win::dnd::default_transfer(&files, &dest, ctrl, shift);
                 cx.update(|cx| crate::status_center::transfer(cx, kind, files, dest));
@@ -2916,6 +3023,17 @@ mod hidden_ext_tests {
 
     fn dir(name: &str) -> Entry {
         Entry::new(name, EntryKind::Dir, 0, 0, 0, 0)
+    }
+
+    #[test]
+    fn a_short_shortcut_name_drops_a_files_extension_only() {
+        use super::short_name;
+        use std::path::Path;
+        assert_eq!(short_name(Path::new("/x/qwe.exe"), false).as_deref(), Some("qwe"));
+        assert_eq!(short_name(Path::new("/x/photos.tar.gz"), false).as_deref(), Some("photos.tar"));
+        assert_eq!(short_name(Path::new("/x/.gitignore"), false).as_deref(), Some(".gitignore"));
+        assert_eq!(short_name(Path::new("/x/v1.2"), true).as_deref(), Some("v1.2"));
+        assert_eq!(short_name(Path::new("/"), true), None);
     }
 
     #[test]

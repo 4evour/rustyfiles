@@ -86,7 +86,10 @@ pub struct Foreground {
 /// borderless topmost window on every monitor, seen on a user's PC where Print Screen closed the open panel), and the capture tools
 /// people bind to it in its place (issue 2819: PixPin's shortcut took the foreground while its overlay was up, and the dock went out
 /// of the picture with the area the user was picking).
-pub const CAPTURE_EXES: [&str; 9] = [
+///
+/// Click to Do (`ClickToDo.exe`, Copilot+ PCs) is the same kind of overlay: Windows lays it over every monitor for a moment at each
+/// press of the Windows key, and the docks of the other monitors blinked with it (issue 6110, found by the reporter).
+pub const CAPTURE_EXES: [&str; 10] = [
     "SnippingTool.exe",
     "ScreenClippingHost.exe",
     "ScreenSketch.exe",
@@ -96,6 +99,7 @@ pub const CAPTURE_EXES: [&str; 9] = [
     "Lightshot.exe",
     "flameshot.exe",
     "PixPin.exe",
+    "ClickToDo.exe",
 ];
 
 /// Whether `path` (a program's path or file name) is one of [`CAPTURE_EXES`].
@@ -170,7 +174,7 @@ pub const UWP_FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// `#32769` is the desktop window itself, the root of every other: visible, without a title bar, as large as the primary monitor. No
 /// walk over the windows meets it, but a chain of owners can end at it: Zoom makes it the owner of its thumbnail's windows while the
 /// meeting is minimised, so the thumbnail in front was taken for a dialog of a full-screen Zoom (issue 2944).
-pub const SHELL_CLASSES: [&str; 10] = [
+pub const SHELL_CLASSES: [&str; 12] = [
     "#32769",
     "Shell_LightDismissOverlay",
     "Progman",
@@ -180,6 +184,10 @@ pub const SHELL_CLASSES: [&str; 10] = [
     "Windows.UI.Core.CoreWindow",
     "XamlExplorerHostIslandWindow",
     "MultitaskingViewFrame",
+    // During Win+Ctrl+Left/Right the centre probe can hit Explorer's borderless switcher on each monitor (#2675).
+    "VirtualDesktopHotkeySwitcher",
+    // Win+Comma puts a monitor-sized Peek overlay in the foreground (#2675, #2676).
+    "LivePreview",
     "TaskListThumbnailWnd",
 ];
 
@@ -402,6 +410,21 @@ pub fn on_monitor(monitor: Rect) -> bool {
 
     // 3. Bounded Z-order walk (at most 15 windows, early exit on first match on this monitor)
     topmost_on_monitor(monitor)
+}
+
+/// What [`on_monitor`] looks at first, for a log line: the window in front and the one at the middle of `monitor`, each with its
+/// rectangle. A Dock that goes away for a moment says so little on the screen that only the window's name tells why (issue 6110).
+pub fn seen_on(monitor: Rect) -> String {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, WindowFromPoint};
+    let line = |h: windows::Win32::Foundation::HWND| {
+        let rect = window_info(h).map_or_else(String::new, |w| format!(" {},{} {}x{}", w.rect.left, w.rect.top, w.rect.width(), w.rect.height()));
+        format!("{}{rect}", crate::window::describe(h.0 as isize))
+    };
+    let middle = POINT { x: monitor.left + monitor.width() / 2, y: monitor.top + monitor.height() / 2 };
+    // SAFETY: plain reads of the window in front and of the one at a point; both may be gone by the time they are described.
+    let (front, middle) = unsafe { (GetForegroundWindow(), GetAncestor(WindowFromPoint(middle), GA_ROOT)) };
+    format!("in front: {}; in the middle: {}", line(front), line(middle))
 }
 
 /// Whether `hwnd` is a dialog/popup belonging to a full-screen window of the same app on `monitor`:
@@ -676,6 +699,13 @@ mod tests {
     }
 
     #[test]
+    fn the_log_line_names_the_window_in_front_and_the_one_in_the_middle() {
+        // read-only; with nothing in front (a locked session) the line says "none"
+        let line = seen_on(super::super::system::primary_monitor().expect("a primary monitor").rect);
+        assert!(line.starts_with("in front: ") && line.contains("; in the middle: "), "{line}");
+    }
+
+    #[test]
     fn a_screenshot_overlay_is_never_full_screen() {
         // (Snipping Tool's overlay: a borderless window over the whole monitor, in front while the user picks the area)
         assert!(!is_fullscreen(Some(&Foreground { capture: true, ..fg(MON) }), MON));
@@ -693,6 +723,8 @@ mod tests {
         assert!(is_capture_exe("sharex.exe"));
         // (issue 2819: PixPin's screenshot shortcut)
         assert!(is_capture_exe(r"C:\Program Files\PixPin\PixPin.exe"));
+        // (issue 6110: Windows' Click to Do overlay at the Windows key)
+        assert!(is_capture_exe("ClickToDo.exe"));
         assert!(!is_capture_window(0));
     }
 
@@ -704,6 +736,24 @@ mod tests {
         f.caption = false;
         f.shell = is_shell_class("Shell_LightDismissOverlay");
         assert!(!is_fullscreen(Some(&f), Rect::new(0, 0, 2560, 1440)));
+    }
+
+    #[test]
+    fn switching_virtual_desktops_does_not_hide_the_dock_on_any_monitor() {
+        // Explorer covered each of three monitors with a separate popup (#2675).
+        for left in [-1920, 0, 1920] {
+            let monitor = Rect::new(left, 0, left + 1920, 1080);
+            let popup = Foreground { borderless_popup: true, ..fg(monitor) };
+            assert!(is_fullscreen(Some(&popup), monitor));
+            let switcher = Foreground { shell: is_shell_class("VirtualDesktopHotkeySwitcher"), ..popup };
+            assert!(!is_fullscreen(Some(&switcher), monitor));
+        }
+    }
+
+    #[test]
+    fn peeking_at_the_desktop_does_not_hide_the_dock() {
+        let peek = Foreground { shell: is_shell_class("LivePreview"), borderless_popup: true, ..fg(MON) };
+        assert!(!is_fullscreen(Some(&peek), MON));
     }
 
     #[test]

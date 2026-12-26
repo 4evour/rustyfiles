@@ -9,18 +9,25 @@
 mod ops;
 pub mod collate;
 pub mod convert_documents;
+pub mod dbus;
 mod devices;
+pub mod ffmpeg_video;
 mod inotify;
+pub mod indexer;
 pub mod lockers;
 pub mod gvfs;
-// SFTP (issue 1379) and the translator of the shared crates' texts (issue 1225): the Windows build's own code, which is plain
-// Rust. The stubs that stood here left SFTP out and showed those texts in Turkish.
+// SFTP (issue 1379), camera embedded thumbnails, and the translator of the shared crates' texts (issue 1225):
+// the Windows build's own pure-Rust code, shared directly on Linux.
+#[path = "../../rf-win/src/embedded_thumb.rs"]
+pub mod embedded_thumb;
 #[path = "../../rf-win/src/sftp.rs"]
 pub mod sftp;
 #[path = "../../rf-win/src/tr.rs"]
 pub mod tr;
+pub mod mpegts;
 pub mod openwith;
 pub mod platform;
+pub mod propcols;
 pub mod recent;
 pub mod search;
 mod stubs;
@@ -28,6 +35,7 @@ mod thumbnails;
 
 pub use platform::*;
 pub use stubs::*;
+pub use dbus::filemanager1;
 
 pub use platform::drives::{Drive, DriveKind, list_drives};
 pub use platform::known::{KnownFolder, known_folders};

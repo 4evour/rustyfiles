@@ -185,6 +185,8 @@ impl LeftIsland {
                 icon: picture.clone(),
                 icon_small: picture.clone(),
                 anchor_x: along * window.scale_factor(),
+                // The left island's launchers do not magnify: the preview stands a small step over the glass.
+                reach: 0.0,
                 glass: self.glass.clone(),
             }),
             cx,
@@ -285,6 +287,7 @@ impl LeftIsland {
     }
 
     fn sync_hover_grow(&mut self, cx: &App) {
+        self.button.set_speed(super::plan::animation_speed(cx.try_global::<crate::settings::Settings>()));
         let grow = cx.try_global::<crate::settings::Settings>().is_none_or(|s| start_hover_grows(s.dock_hover()));
         self.button.set_hover_grow(grow, self.now_ms(), crate::settings::animations());
     }
@@ -326,6 +329,7 @@ impl LeftIsland {
     /// when it was opened by the keyboard or the search field.
     pub fn panel_changed(&mut self, open: bool, cx: &mut Context<Self>) {
         let (now, animate) = (self.now_ms(), crate::settings::animations());
+        self.button.set_speed(super::plan::animation_speed(cx.try_global::<crate::settings::Settings>()));
         self.button.panel_changed(open, now, animate);
         cx.notify();
     }
@@ -398,6 +402,11 @@ impl LeftIsland {
             c.extend(self.pin_boxes());
             c
         };
+        // (the Start button takes the whole end of the island, see `render`)
+        let start = vertical || self.mon.is_home() || plan::secondary_logo(plan::shown_search(self.search));
+        if start && point.0 < plan::SIDE_PAD + plan::LOGO {
+            return false;
+        }
         super::empty::side_is_empty(self.wanted_length(cx), super::host::side_height_on(self.mon, cx), &controls, point)
     }
 
@@ -686,18 +695,22 @@ impl Render for LeftIsland {
             }
             start_button::custom_logo(img.clone(), frames, k, scale_factor).into_any_element()
         } else {
-            start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx)).into_any_element()
+            start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_start_logo_round)).into_any_element()
         };
         let logo = div()
             .id("dock-logo")
             .relative()
-            .size(px(plan::LOGO * k))
+            // the button takes a click on the island's whole end, not on the logo's square alone: up to the glass's edge and as high as
+            // the glass (issue 5797); the logo stays where it was
+            .when(!vertical, |d| d.h_full().ml(px(-plan::SIDE_PAD * k)).pl(px(plan::SIDE_PAD * k)))
+            .when(vertical, |d| d.w_full().mt(px(-plan::SIDE_PAD * k)).pt(px(plan::SIDE_PAD * k)))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(logo_el)
-            .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().size_full())
+            .child(div().relative().flex_shrink_0().size(px(plan::LOGO * k)).flex().items_center().justify_center().child(logo_el))
+            .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().top_0().left_0().size_full())
             .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_press(cx)))
             // A right click opens the Start button's own menu of system tools in a standalone pop-up window (issue 156).
             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, _, cx| {
